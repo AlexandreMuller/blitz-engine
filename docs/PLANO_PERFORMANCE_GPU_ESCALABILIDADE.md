@@ -1,6 +1,6 @@
 # Plano de Performance GPU, Estabilidade e Escalabilidade — EEVEE/UPBGE
 
-> **Acompanhamento atualizado:** 2026-11-26. Consulte o quadro abaixo e as etiquetas nos títulos;
+> **Acompanhamento atualizado:** 2026-11-29. Consulte o quadro abaixo e as etiquetas nos títulos;
 > só marque uma entrega como concluída após o gate indicado e com evidência registrada em
 > `docs/RESULTADOS_PERFORMANCE_GPU.md`.
 > **Continuidade:** sucede `PLANO_PERFORMANCE_RASTERIZACAO.md` e
@@ -22,7 +22,7 @@ gargalo.
 | 0 — 3.1 câmera | PARCIAL | Player standalone corrigido e medido; validação embedded continua aberta. |
 | 0 — 3.2 harness | CONCLUÍDA | Bench determinístico, JSONL e fingerprint entregues. |
 | 0 — 3.3 cenas | PARCIAL | City Street e proxy medidos; matriz completa de cenas pendente. |
-| 1 — 4.1 readbacks | PARCIAL | Correção e teste adicionados; executar GTests com `WITH_GTESTS=ON`. |
+| 1 — 4.1 readbacks | PARCIAL | Teste compilado com `WITH_GTESTS=ON`; a execução GPU termina no assert de teardown do allocator (`MEM_get_memory_blocks_in_use() == 0`, `mallocn.cc:156`), ainda sem resultado válido do gate. |
 | 1 — 4.2 estatísticas de sombra | CONCLUÍDA | Poll atrasado e A/B documentados; sem promessa de speedup. |
 | 2 — 5.1 componentes | CONCLUÍDA | Timestamp Vulkan e writer opt-in presentes. |
 | 2 — 5.2 requisitos | PARCIAL | Cobertura registrada; GTests e comparação de fabricante pendentes. |
@@ -34,7 +34,7 @@ gargalo.
 | 3 — 6.3 controles | PARCIAL | Knobs implementados; validação de qualidade das variantes continua aberta. |
 | 4A — sombras/B2 | NÃO INICIADA | Primeiro concluir o gate interativo de B2 e perfilar cenário móvel de sombras. |
 | 4B — raytrace/denoisers | PARCIAL | Experimentos de qualidade opt-in; falta sequência visual aprovada para adotar. |
-| 4C — geometria/LOD/instancing | EM ANDAMENTO | 4C.1/4C.2 concluídas; revisão visual interna sem popping evidente; 9 trocas 2→1 correlacionadas, com um único outlier GPU de 36,58 ms e nenhum >33 ms nas 8 repetições seguintes; falta A/B de desempenho e aceite visual final; correção de animações 60/61 FPS ainda sem validação em runtime; 4C.4 em instrumentação: definir semântica de triângulos por view e tratar visibilidade GPU dos indirect sem inferência. |
+| 4C — geometria/LOD/instancing | EM ANDAMENTO | 4C.1/4C.2 concluídas; 4C.3 parcial, com A/B, aceite visual e validação runtime de 60/61 FPS pendentes; 4C.4 instrumentada e smoke runtime aprovado. `gpu_tests`/`blender_test` compilam, mas CTest `gpu`/`draw` falha no assert de teardown do allocator (`MEM_get_memory_blocks_in_use() == 0`, `mallocn.cc:156`); gate ainda aberto. Índices de sombra são locais; strips/fans, direct multi-view e indirect opacos permanecem inválidos. |
 | 4D — CPU Vulkan | CONDICIONAL | Iniciar apenas se trace demonstrar CPU de record alto com GPU ociosa. |
 | 5 — qualidade adaptativa | BLOQUEADA | Aguardar aceite de otimizações estáticas da Fase 4. |
 | 6 — trabalho avançado | CONDICIONAL | Occlusion/multi-draw/hLOD dependem de gargalo residual medido. |
@@ -425,7 +425,7 @@ desempenho.
 | 4C.1 Telemetria da seleção LOD | CONCLUÍDA | Timestamps monotônicos; smoke e matriz correlacionados cobriram níveis 0/1/2 em still/translate. |
 | 4C.2 Razões de instancing e batches | CONCLUÍDA | Fixture single/shared mesh confirmou objetos→protótipos→grupos→draws; contadores são agregados por frame, sem atribuição por view. |
 | 4C.3 Authoring e validação de LOD | PARCIAL | Ferramenta, pares 0/1 e 1/2 na mesma pose, revisão visual interna e transições dinâmicas registradas; 8 repetições adicionais da troca 2→1 sem hitch GPU recorrente >33 ms; falta A/B pareado para ganho/regressão, aceite visual final e validação em runtime da correção de FPS alto. |
-| 4C.4 Triângulos de câmera e shadow views | EM ANDAMENTO | Contagem por view + ring de readback assíncrono e analyzer implementados; build `bf_draw`/shaders passou. Falta runtime `BGE_GPU_PROFILE` com câmera/sombras e teste GPU draw (`WITH_GTESTS=OFF` neste build); shadow indices são locais à invocação, strips/fans e direct draws multi-view ficam inválidos. |
+| 4C.4 Triângulos de câmera e shadow views | EM ANDAMENTO | Smoke runtime na mesma `city_street_bench.blend` da 4C.3 passou: player exit 0, 114 câmera + 14.592 slots shadow válidos, 0 drops e `source_frame` associado; build Release passou. Build de testes habilitado compilou `gpu_tests`/`blender_test` (CMake Tools selecionou Debug); CTest `gpu`/`draw` e filtros focados encerram no assert de teardown `MEM_get_memory_blocks_in_use() == 0` (`mallocn.cc:156`), sem fechar o gate. Índices de sombra são locais; strips/fans, direct multi-view e indirect opacos ficam inválidos. |
 
 1. **[PARCIAL] LOD discreto KX já existente:** gerar níveis offline com Decimate/Subsurf estático, configurar
    distância + histerese e preservar materiais/layouts compatíveis. Nunca executar Decimate por

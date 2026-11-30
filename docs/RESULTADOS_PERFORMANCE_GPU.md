@@ -97,10 +97,10 @@ Artefatos: `areatest_tmp/perf_gpu/out/phase4c_lod_transition_repeat60/`.
 registradas; a fase permanece parcial até existir A/B pareado que meça ganho/regressão, aceite
 visual final e validação em runtime do problema de FPS alto. Não adotar LOD nem declarar ganho
 com as capturas atuais. A instrumentação objetos→protótipos→grupos→draws está concluída para
-contagem global; a instrumentação por câmera/shadow view foi implementada, mas aguarda validação
-em runtime no gate 4C.4.
+contagem global; a instrumentação por câmera/shadow view passou por smoke runtime, mas ainda aguarda
+o teste GPU draw/readback no gate 4C.4.
 
-**Instrumentação 4C.4 [EM ANDAMENTO; build validado, runtime pendente]:** a métrica é triângulos
+**Instrumentação 4C.4 [EM ANDAMENTO; build + smoke runtime validados; CTest bloqueado]:** a métrica é triângulos
 submetidos após o culling de cada view, não primitivas rasterizadas. `DrawGroup` agora carrega a
 topologia resolvida e a quantidade de triângulos por instância. O shader de command generation
 acumula a geometria dos protótipos visíveis para cada bit da view e um ring de cinco SSBOs publica
@@ -112,13 +112,33 @@ O caminho de câmera é escopado por `ShadingView`; vistas panorâmicas mantêm 
 escopo de sombra cobre a invocação multi-view, com índices locais (não há identidade estável de
 luz/tilemap). Triângulos/listas e adjacency têm contagem definida; pontos/linhas contribuem zero.
 Strips/fans são marcados inválidos porque o comprimento não resolve reinícios de primitiva. Draws
-diretos multi-view também invalidam a atribuição por view em vez de copiar uma contagem agregada.
-O build `bf_gpu` + `bf_draw` + `bf_draw_shaders` Release passou. O teste ad hoc do analyzer cobriu
-registros válidos/inválidos, frames correlacionados e drops. Os testes GPU de draw/readback não
-foram executados porque esta configuração tem `WITH_GTESTS=OFF`; falta executar com
-`BGE_GPU_PROFILE` em uma cena com câmera e sombras e confirmar `valid=1`, ausência de drops e
-associação correta de `source_frame`. Até esse runtime, os resultados permanecem experimentais e
-a 4C.4 não está concluída.
+diretos multi-view e indirect draws CPU-opacos também invalidam a atribuição por view em vez de
+copiar uma contagem agregada ou inferir argumentos.
+O build Release de `bf_gpu`, `bf_draw`, `bf_draw_shaders` e `blenderplayer` passou. Em 2026-11-28,
+o smoke standalone repetiu a cena `city_street_bench.blend` da 4C.3, trajeto `translate`, 153
+frames de warmup e 13 medidos, 1280×720. Após corrigir a liberação dos SSBOs no shutdown, o player
+encerrou com código 0 e não reportou `VMA: UNFREED ALLOCATION`; o `totblock: 145` permanece na
+mesma faixa dos logs da 4C.3 (144–145). O JSONL teve 114/114 amostras de câmera e 14.592/14.592
+slots de sombra válidos, zero registros de drops, todos os `source_frame` associados a `cpu_frame`
+e índices dentro da capacidade. Só 32 slots de sombra tiveram triângulos > 0; os demais são slots
+da capacidade fixa, não views ativas confirmadas. O analyzer, limitado a 8 frames correlacionados,
+registrou 8 amostras de câmera e 1.024 slots de sombra válidos. O resumo agora explicita “por slot”
+para não interpretar capacidade de sombra como quantidade de views ativas. Essa amostra curta não
+é A/B nem evidência de ganho de performance.
+
+O teste ad hoc do analyzer cobriu registros válidos/inválidos, frames correlacionados e drops. Para
+fechar o gate, foi configurado um build separado com `WITH_GTESTS=ON`,
+`WITH_GPU_BACKEND_TESTS=ON` e `WITH_GPU_DRAW_TESTS=ON`; os alvos `gpu_tests` e `blender_test`
+compilaram. O CMake Tools selecionou a configuração `Debug` (apesar do nome do diretório e da
+intenção `Release`), e foi necessário incluir localmente no `PATH` as DLLs de runtime para iniciar
+os executáveis. `atomic` passou; CTest `gpu` e `draw` falharam ao sair com
+`MEM_get_memory_blocks_in_use() == 0`, em `intern/guardedalloc/intern/mallocn.cc:156`. Filtros
+focados em `math_lib`, no teste preexistente `storage_buffer_create_update_read` e nos dois testes
+de readback assíncrono terminaram com o mesmo assert, sem resultado individual do GoogleTest.
+Assim, a falha não foi atribuída especificamente aos novos testes e a execução não fecha o gate.
+A 4C.4 permanece aberta até resolver a falha de teardown do fixture GPU e repetir draw/readback;
+as limitações semânticas de identidade das shadow views e topologias não suportadas também seguem
+registradas. Evidências do runtime: [saída do runtime 4C.4](../areatest_tmp/perf_gpu/out/phase4c4_runtime_20261128b/).
 
 **Diagnóstico adicional — transformações com FPS de cena acima de 60 [CORREÇÃO COMPILADA; runtime pendente]:**
 o caminho `RESTRICT_ANIMATION` comparava o tempo decorrido com `1/FPS` usando `>` e descartava
@@ -316,7 +336,7 @@ mesmo hardware/build da entrega 1; runs em `out/e2_new` (default) e `out/e2_lega
 | `vk_storage_buffer.cc`, `vk_vertex_buffer.cc` | `read_if_ready()` não chama mais `wait_for_timeline()`: consome apenas quando `submission_finished_timeline_get()` cobre a timeline pendente; sem resultado pronto retorna `false` **sem wait, sem flush e sem nova cópia** sobre o staging/mapped buffer em uso; `read_if_ready_timeline_`/`in_use_` só são limpos após consumo válido; invalidation de memória mapeada preservada |
 | `DRW_gpu_wrapper.hh` | novo `StorageCommon::read_if_ready()` no wrapper DRW (usa `GPU_storagebuf_read_if_ready` já existente) |
 | `eevee_shadow.cc` | no game render loop, `ShadowModule::init()` troca o `read()` síncrono por poll atrasado; warnings só com estatística válida (sem warning de dado obsoleto); o `async_flush_to_host()` do render loop é pulado nesse modo (o próprio poll submete a cópia do próximo frame — sem cópia+flush duplicados). `BGE_SHADOW_STATS_LEGACY_READ=1` restaura o comportamento antigo; F12/light bake e viewport DCC inalterados |
-| `storage_buffer_test.cc` | novo teste `storage_buffer_read_if_ready`: polls sucessivos com a fila ocupada, dados corretos, ciclo repetido sem crash, caminho síncrono funcional após polling (compila quando `WITH_GTESTS=ON`; a suíte está OFF neste build) |
+| `storage_buffer_test.cc` | novos testes `storage_buffer_read_if_ready` e `storage_buffer_read_if_ready_once`; ambos compilam no build separado com `WITH_GTESTS=ON`. O CTest `gpu` não fornece resultado individual: o processo termina no assert de teardown do allocator descrito na síntese 4C.4 |
 
 ### Verificação do aceite
 
