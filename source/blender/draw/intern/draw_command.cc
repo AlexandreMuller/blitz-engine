@@ -273,6 +273,9 @@ void DrawMulti::execute(RecordingState &state) const
 
 void DrawIndirect::execute(RecordingState &state) const
 {
+  if (DRW_game_view_work_context_get().enabled) {
+    DRW_game_view_work_invalidate();
+  }
   state.front_facing_set(res_id.has_inverted_handedness());
 
   gpu::Batch *gpu_batch = batch->gpu_batch();
