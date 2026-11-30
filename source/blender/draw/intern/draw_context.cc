@@ -3754,6 +3754,11 @@ void DRW_game_view_work_add_direct_triangles(const uint64_t triangles, const boo
   }
 }
 
+void DRW_game_view_work_invalidate()
+{
+  DRW_game_view_work_add_direct_triangles(0, false);
+}
+
 void DRWGameWorkCounters::reset_frame()
 {
   shadow_page_used = 0;
@@ -4022,7 +4027,7 @@ void DRW_game_gpu_profile_flush()
       continue;
     }
     if (!slot.ready) {
-      slot.ready = slot.buffer->read_if_ready();
+      slot.ready = slot.buffer->read_if_ready_once();
     }
     if (slot.ready) {
       drw_view_work_consume_slot(slot, work_counters);
@@ -4030,6 +4035,12 @@ void DRW_game_gpu_profile_flush()
     else {
       dropped_readbacks++;
     }
+  }
+  for (DRWViewWorkReadbackSlot &slot : drw_view_work_slots) {
+    slot.buffer.reset();
+    slot.entries.clear();
+    slot.pending = false;
+    slot.ready = false;
   }
   if (!was_enabled) {
     DRW_gpu_context_disable();

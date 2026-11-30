@@ -676,6 +676,7 @@ class DRWGameViewWorkScope {
 DRWGameViewWorkContext DRW_game_view_work_context_get();
 gpu::StorageBuf *DRW_game_view_work_buffer_get();
 void DRW_game_view_work_add_direct_triangles(uint64_t triangles, bool valid);
+void DRW_game_view_work_invalidate();
 
 /* RAII scoped timer: accumulates seconds into `dest` on scope exit.
  * When `enabled` is false, timings are written to a throwaway slot (near-zero cost). */
