@@ -2813,13 +2813,13 @@ bNodeTreeType *node_tree_type_find_builtin(const int tree_type)
   return nullptr;
 }
 
-ResourceScope *scope1 = MEM_new<ResourceScope>("scope1");
+ResourceScope *scope1 = nullptr;
 static void defer_free_tree_type(bNodeTreeType *tree_type)
 {
   scope1->add_destruct_call([tree_type]() { MEM_delete(tree_type); });
 }
 
-ResourceScope *scope2 = MEM_new<ResourceScope>("scope2");
+ResourceScope *scope2 = nullptr;
 static void defer_free_node_type(bNodeType *ntype)
 {
   scope2->add_destruct_call([ntype]() {
@@ -2830,7 +2830,7 @@ static void defer_free_node_type(bNodeType *ntype)
   });
 }
 
-ResourceScope *scope3 = MEM_new<ResourceScope>("scope3");
+ResourceScope *scope3 = nullptr;
 static void defer_free_socket_type(bNodeSocketType *stype)
 {
   scope3->add_destruct_call([stype]() {
@@ -6177,6 +6177,10 @@ void node_type_storage(bNodeType &ntype,
 
 void node_system_init()
 {
+  BLI_assert(scope1 == nullptr && scope2 == nullptr && scope3 == nullptr);
+  scope1 = MEM_new<ResourceScope>("scope1");
+  scope2 = MEM_new<ResourceScope>("scope2");
+  scope3 = MEM_new<ResourceScope>("scope3");
   register_nodes();
 }
 
@@ -6213,6 +6217,9 @@ void node_system_exit()
   MEM_delete(scope1);
   MEM_delete(scope2);
   MEM_delete(scope3);
+  scope1 = nullptr;
+  scope2 = nullptr;
+  scope3 = nullptr;
 }
 
 /* -------------------------------------------------------------------- */
