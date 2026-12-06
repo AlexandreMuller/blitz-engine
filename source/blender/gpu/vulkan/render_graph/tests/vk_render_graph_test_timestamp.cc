@@ -72,13 +72,11 @@ TEST_F(VKRenderGraphTestTimestamp, not_reordered_around_dependent_copy)
   VKWriteTimestampNode::CreateInfo ts0 = {pool, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
   render_graph->add_node(ts0);
 
-  VKCopyBufferNode::CreateInfo copy_buffer = {};
-  copy_buffer.src_buffer = buffer_src;
-  copy_buffer.dst_buffer = buffer_dst;
-  copy_buffer.region.srcOffset = 0;
-  copy_buffer.region.dstOffset = 0;
-  copy_buffer.region.size = 1024;
-  render_graph->add_node(copy_buffer);
+  VKNodeData<VKCopyBufferNode> copy_buffer = render_graph->alloc_node<VKCopyBufferNode>();
+  copy_buffer.data.src_buffer = buffer_src;
+  copy_buffer.data.dst_buffer = buffer_dst;
+  copy_buffer.data.regions.append(VkBufferCopy{.srcOffset = 0, .dstOffset = 0, .size = 1024});
+  copy_buffer.finalize(*render_graph, copy_buffer.data);
 
   VKWriteTimestampNode::CreateInfo ts1 = {pool, 1, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
   render_graph->add_node(ts1);

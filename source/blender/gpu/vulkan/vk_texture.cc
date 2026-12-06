@@ -27,7 +27,11 @@
 
 #include "BKE_global.hh"
 
+#include "CLG_log.h"
+
 namespace blender::gpu {
+
+static CLG_LogRef LOG = {"gpu.vulkan"};
 
 static VkImageAspectFlags to_vk_image_aspect_single_bit(const VkImageAspectFlags format,
                                                         bool stencil)
@@ -47,18 +51,21 @@ VKTexture::~VKTexture()
     /* External-import path: image + memory are not VMA-managed.
      * Unregister from the resource state tracker before destroying. */
     VKDevice &device = VKBackend::get().device;
-    device.resources.remove_image(vk_image_);
-    device.functions.vkDestroyImage(device.vk_handle(), vk_image_, nullptr);
+    device.resources.remove_image(resource_.resource_handle);
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
     device.functions.vkFreeMemory(device.vk_handle(), imported_memory_, nullptr);
-    vk_image_ = VK_NULL_HANDLE;
+    resource_.vk_handle = VK_NULL_HANDLE;
+    resource_.resource_handle = 0;
     imported_memory_ = VK_NULL_HANDLE;
     return;
   }
-  if (vk_image_ != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
-    VKDiscardPool::discard_pool_get().discard_image(vk_image_, allocation_);
-    vk_image_ = VK_NULL_HANDLE;
-    allocation_ = VK_NULL_HANDLE;
+  if (resource_.vk_handle != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
+    /* Release the owner reference; at zero ref count the image becomes discardable. */
+    VKDevice &device = VKBackend::get().device;
+    device.resources.deref_resource(resource_.resource_handle);
   }
+  resource_.resource_handle = 0;
+  allocation_ = VK_NULL_HANDLE;
 }
 
 void VKTexture::generate_mipmap()
@@ -220,9 +227,15 @@ void VKTexture::read_sub(
   TransferRegion full_transfer_region({offset, extent, layers});
   const VkDeviceSize sample_bytesize = to_bytesize(device_format_);
   const VkDeviceSize host_sample_bytesize = to_bytesize(format_, format);
-  /* For a texture view the raw bytes are reinterpretable with the base format but must be read
-   * back as the view (#format_) for them to be numerically correct. */
-  const TextureFormat data_storage_format = is_texture_view() ? format_ : device_format_;
+  /* A texture view that reinterprets the source format stores its raw bytes in the base format,
+   * so they must be read back as the view (#format_) to be numerically correct. A view that keeps
+   * the source format uses #device_format_, which differs from #format_ for emulated formats
+   * (RGB16F and RGB32F are stored as RGBA). Matches the format selection in #image_view_get. */
+  const bool reinterprets_format = is_texture_view() &&
+                                   (source_texture_->usage_get() &
+                                    GPU_TEXTURE_USAGE_FORMAT_VIEW) &&
+                                   format_ != static_cast<VKTexture *>(source_texture_)->format_;
+  const TextureFormat data_storage_format = reinterprets_format ? format_ : device_format_;
   const uint64_t x_bytesize = sample_bytesize * extent.x;
   const uint64_t xy_bytesize = x_bytesize * extent.y;
   const uint64_t xyz_bytesize = xy_bytesize * extent.z;
@@ -287,16 +300,22 @@ void VKTexture::read_sub(
     VKBuffer &staging_buffer = staging_buffers[index];
     size_t sample_len = transfer_region.sample_count();
     size_t device_memory_size = sample_len * to_bytesize(device_format_);
-    staging_buffer.create(device_memory_size,
-                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                          /* Although we are only reading, we need to set the host access random
-                           * bit to improve the performance on AMD GPUs. */
-                          VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-                              VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                          0.2f,
-                          false,
-                          "VKTexture::read_sub");
+    if (!staging_buffer.create(device_memory_size,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                               /* Although we are only reading, we need to set the host access
+                                * random bit to improve the performance on AMD GPUs. */
+                               VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                   VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                               0.2f,
+                               false,
+                               "VKTexture::read_sub"))
+    {
+      CLOG_ERROR(&LOG,
+                 "Unable to read texture as the staging buffer could not be allocated. The "
+                 "result is filled with zeros.");
+      continue;
+    }
 
     render_graph::VKCopyImageToBufferNode::CreateInfo copy_image_to_buffer = {};
     render_graph::VKCopyImageToBufferNode::Data &node_data = copy_image_to_buffer.node_data;
@@ -318,6 +337,8 @@ void VKTexture::read_sub(
     node_data.region.imageSubresource.layerCount = transfer_region.layers.size();
 
     context.render_graph().add_node(copy_image_to_buffer);
+    context.render_graph().add_node(
+        render_graph::VKSynchronizeReadbackNode::CreateInfo{staging_buffer.resource()});
   }
 
   /* Submit and wait for the transfers to be completed. */
@@ -334,6 +355,10 @@ void VKTexture::read_sub(
     size_t data_offset = full_transfer_region.result_offset(transfer_region.offset,
                                                             transfer_region.layers.start()) *
                          host_sample_bytesize;
+    if (!staging_buffer.is_mapped()) {
+      memset(static_cast<uint8_t *>(r_data) + data_offset, 0, sample_len * host_sample_bytesize);
+      continue;
+    }
     staging_buffer.invalidate_mapped_memory();
     convert_device_to_host(static_cast<void *>(static_cast<uint8_t *>(r_data) + data_offset),
                            staging_buffer.mapped_memory_get(),
@@ -448,8 +473,8 @@ void VKTexture::update_sub(int mip,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         {vk_image_aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
     };
-    device.functions.vkTransitionImageLayout(device.vk_handle(), 1, &image_layout_transition);
-    device.resources.update_image_layout(vk_image_handle(),
+    device.functions.vkTransitionImageLayoutEXT(device.vk_handle(), 1, &image_layout_transition);
+    device.resources.update_image_layout(resource_.resource_handle,
                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     /* TODO: Add support for VK_HOST_IMAGE_COPY_MEMCPY_EXT flag. It would theoretically allow
      * faster uploading, but requires sub resource to match our CPU layout. */
@@ -471,7 +496,7 @@ void VKTexture::update_sub(int mip,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         1,
         &vk_memory_to_image_copy};
-    device.functions.vkCopyMemoryToImage(device.vk_handle(), &vk_copy_memory_to_image);
+    device.functions.vkCopyMemoryToImageEXT(device.vk_handle(), &vk_copy_memory_to_image);
 
     has_data_ = true;
     return;
@@ -480,14 +505,20 @@ void VKTexture::update_sub(int mip,
   VKBuffer staging_buffer;
   VKResourceWithHandle<VkBuffer> buffer = {};
   if (data) {
-    staging_buffer.create(device_memory_size,
-                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                          VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                              VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                          0.4f,
-                          false,
-                          "VKTexture::update_sub");
+    if (!staging_buffer.create(device_memory_size,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                               VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                   VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                               0.4f,
+                               false,
+                               "VKTexture::update_sub"))
+    {
+      CLOG_ERROR(&LOG,
+                 "Unable to update texture as the staging buffer could not be allocated. The "
+                 "previous contents are kept.");
+      return;
+    }
     buffer = staging_buffer.resource();
     /* Rows are sequentially stored, when unpack row length is 0, or equal to the extent width. In
      * other cases we unpack the rows to reduce the size of the staging buffer and data transfer.
@@ -619,10 +650,11 @@ bool VKTexture::init_internal_external_memory(VkExternalMemoryHandleTypeFlagBits
 
   /* Free the VMA-managed image created by allocate() — we replace it with an imported one.
    * Must unregister from the resource state tracker first (allocate() registers it). */
-  if (vk_image_ != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
-    device.resources.remove_image(vk_image_);
-    vmaDestroyImage(device.mem_allocator_get(), vk_image_, allocation_);
-    vk_image_ = VK_NULL_HANDLE;
+  if (resource_.vk_handle != VK_NULL_HANDLE && allocation_ != VK_NULL_HANDLE) {
+    device.resources.remove_image(resource_.resource_handle);
+    vmaDestroyImage(device.mem_allocator_get(), resource_.vk_handle, allocation_);
+    resource_.vk_handle = VK_NULL_HANDLE;
+    resource_.resource_handle = 0;
     allocation_ = VK_NULL_HANDLE;
   }
 
@@ -654,18 +686,18 @@ bool VKTexture::init_internal_external_memory(VkExternalMemoryHandleTypeFlagBits
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
   VkResult result = device.functions.vkCreateImage(
-      device.vk_handle(), &image_info, nullptr, &vk_image_);
+      device.vk_handle(), &image_info, nullptr, &resource_.vk_handle);
   if (result != VK_SUCCESS) {
-    vk_image_ = VK_NULL_HANDLE;
+    resource_.vk_handle = VK_NULL_HANDLE;
     return false;
   }
-  debug::object_label(vk_image_, name_.c_str());
+  debug::object_label(resource_.vk_handle, name_.c_str());
 
   /* Step 2: Query memory requirements; check if dedicated allocation is required. */
   VkMemoryDedicatedRequirements dedicated_reqs = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
   VkMemoryRequirements2 mem_reqs2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
   VkImageMemoryRequirementsInfo2 img_req_info = {
-      VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, vk_image_};
+      VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, resource_.vk_handle};
   device.functions.vkGetImageMemoryRequirements2(device.vk_handle(), &img_req_info, &mem_reqs2);
   const VkMemoryRequirements &mem_reqs = mem_reqs2.memoryRequirements;
 
@@ -683,14 +715,14 @@ bool VKTexture::init_internal_external_memory(VkExternalMemoryHandleTypeFlagBits
     }
   }
   if (memory_type_index == UINT32_MAX) {
-    device.functions.vkDestroyImage(device.vk_handle(), vk_image_, nullptr);
-    vk_image_ = VK_NULL_HANDLE;
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
     return false;
   }
 
   /* Step 4: Allocate memory importing the external handle. */
   VkMemoryDedicatedAllocateInfo dedicated_alloc_info = {
-      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, vk_image_, VK_NULL_HANDLE};
+      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, resource_.vk_handle, VK_NULL_HANDLE};
 
   VkMemoryAllocateInfo mem_alloc_info = {};
   mem_alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -717,33 +749,34 @@ bool VKTexture::init_internal_external_memory(VkExternalMemoryHandleTypeFlagBits
   mem_alloc_info.pNext = &import_win32_info;
 #else
   /* macOS: no external memory import supported. */
-  vkDestroyImage(device.vk_handle(), vk_image_, nullptr);
-  vk_image_ = VK_NULL_HANDLE;
+  vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+  resource_.vk_handle = VK_NULL_HANDLE;
   return false;
 #endif
 
   result = device.functions.vkAllocateMemory(
       device.vk_handle(), &mem_alloc_info, nullptr, &imported_memory_);
   if (result != VK_SUCCESS) {
-    device.functions.vkDestroyImage(device.vk_handle(), vk_image_, nullptr);
-    vk_image_ = VK_NULL_HANDLE;
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
     imported_memory_ = VK_NULL_HANDLE;
     return false;
   }
 
   /* Step 5: Bind the imported memory to the image. */
   VkBindImageMemoryInfo bind_info = {
-      VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, vk_image_, imported_memory_, 0};
+      VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, resource_.vk_handle, imported_memory_, 0};
   result = device.functions.vkBindImageMemory2(device.vk_handle(), 1, &bind_info);
   if (result != VK_SUCCESS) {
     device.functions.vkFreeMemory(device.vk_handle(), imported_memory_, nullptr);
-    device.functions.vkDestroyImage(device.vk_handle(), vk_image_, nullptr);
-    vk_image_ = VK_NULL_HANDLE;
+    device.functions.vkDestroyImage(device.vk_handle(), resource_.vk_handle, nullptr);
+    resource_.vk_handle = VK_NULL_HANDLE;
     imported_memory_ = VK_NULL_HANDLE;
     return false;
   }
 
-  device.resources.add_image(vk_image_, false, name_.c_str());
+  resource_.resource_handle = device.resources.add_image(
+      resource_.vk_handle, false, VK_NULL_HANDLE, name_.c_str());
   has_data_ = true;
   allow_host_image_copy_ = false;
   return true;
@@ -823,11 +856,14 @@ bool VKTexture::init_internal(gpu::Texture *src, bool use_stencil)
   return true;
 }
 
-void VKTexture::init_swapchain(VkImage vk_image, TextureFormat format)
+void VKTexture::init_swapchain(VkImage vk_image,
+                               ResourceHandle resource_handle,
+                               TextureFormat format)
 {
   device_format_ = format_ = format;
   format_flag_ = to_format_flag(format);
-  vk_image_ = vk_image;
+  resource_.resource_handle = resource_handle;
+  resource_.vk_handle = vk_image;
   type_ = GPU_TEXTURE_2D;
   usage_set(GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_WRITE);
 }
@@ -845,13 +881,13 @@ static float memory_priority(const eGPUTextureUsage texture_usage)
 
 bool VKTexture::allocate()
 {
-  BLI_assert(vk_image_ == VK_NULL_HANDLE);
+  BLI_assert(resource_.vk_handle == VK_NULL_HANDLE);
   BLI_assert(!is_texture_view());
 
   VkExtent3D vk_extent = vk_extent_3d(0);
   const uint32_t limit = (type_ == GPU_TEXTURE_3D) ? GPU_max_texture_3d_size() :
                                                      GPU_max_texture_size();
-  if (vk_extent.depth > limit || vk_extent.height > limit || vk_extent.depth > limit) {
+  if (vk_extent.width > limit || vk_extent.height > limit || vk_extent.depth > limit) {
     return false;
   }
 
@@ -928,16 +964,17 @@ bool VKTexture::allocate()
   result = vmaCreateImage(device.mem_allocator_get(),
                           &image_info,
                           &allocCreateInfo,
-                          &vk_image_,
+                          &resource_.vk_handle,
                           &allocation_,
                           &allocation_info_);
   if (result != VK_SUCCESS) {
     return false;
   }
-  debug::object_label(vk_image_, name_.c_str());
+  debug::object_label(resource_.vk_handle, name_.c_str());
 
   const bool use_subresource_tracking = image_info.arrayLayers > 1 || image_info.mipLevels > 1;
-  device.resources.add_image(vk_image_, use_subresource_tracking, name_.c_str());
+  resource_.resource_handle = device.resources.add_image(
+      resource_.vk_handle, use_subresource_tracking, allocation_, name_.c_str());
 
   return result == VK_SUCCESS;
 }

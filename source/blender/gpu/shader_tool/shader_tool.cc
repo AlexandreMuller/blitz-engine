@@ -49,8 +49,9 @@ static metadata::Source scan_external_symbols(const std::vector<std::string> &fi
   for (const auto &dep : include_data.dependencies) {
     std::string file;
     for (const auto &filename : file_list) {
-      if (filename.find(dep) != std::string::npos) {
+      if (std::filesystem::path(filename).filename() == dep) {
         file = filename;
+        break;
       }
     }
 
@@ -212,6 +213,20 @@ int main(int argc, char **argv)
 
   output_file << result;
 
+  size_t last_slash = filename.find_last_of('/');
+  std::string name = (last_slash == std::string::npos) ? filename :
+                                                         filename.substr(last_slash + 1);
+  std::string metadata_function_name = "metadata_" + name + "_tmp";
+  std::ranges::replace(metadata_function_name, '.', '_');
+
+  metadata_file << metadata.serialize(metadata_function_name);
+  if (is_info) {
+    infos_file << metadata.serialize_infos();
+  }
+  if (!metadata.visited_files.empty()) {
+    visited_files = metadata.visited_files;
+  }
+
   /* The BSL parser records quoted includes in metadata, but unlike GLSL they are not added
    * to `visited_files`. Resolve them here so a changed shared header regenerates shader metadata
    * and the corresponding create-info registration. */
@@ -241,17 +256,6 @@ int main(int argc, char **argv)
     dep_file << escape_path(file) << " ";
   }
   dep_file << "\n";
-
-  size_t last_slash = filename.find_last_of('/');
-  std::string name = (last_slash == std::string::npos) ? filename :
-                                                         filename.substr(last_slash + 1);
-  std::string metadata_function_name = "metadata_" + name + "_tmp";
-  std::ranges::replace(metadata_function_name, '.', '_');
-
-  metadata_file << metadata.serialize(metadata_function_name);
-  if (is_info) {
-    infos_file << metadata.serialize_infos();
-  }
 
   input_file.close();
   output_file.close();

@@ -220,7 +220,6 @@ class GHOST_DeviceVK {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
   };
   VkPhysicalDeviceFeatures2 features = {};
-  VkPhysicalDeviceVulkan11Features features_11 = {};
   VkPhysicalDeviceTimelineSemaphoreFeatures features_timeline_semaphore = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
   VkPhysicalDeviceBufferDeviceAddressFeatures features_buffer_device_address = {
@@ -247,9 +246,7 @@ class GHOST_DeviceVK {
     volk::vkGetPhysicalDeviceProperties2(vk_physical_device, &properties);
 
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    features_11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    features.pNext = &features_11;
-    features_11.pNext = &features_timeline_semaphore;
+    features.pNext = &features_timeline_semaphore;
     features_timeline_semaphore.pNext = &features_buffer_device_address;
     features_buffer_device_address.pNext = &features_robustness2;
     features_robustness2.pNext = &features_acceleration_structure;
@@ -558,6 +555,7 @@ struct GHOST_InstanceVK {
 
   bool create_device(const bool use_vk_ext_swapchain_maintenance1,
                      const bool is_debug,
+                     const bool no_hw_rt,
                      blender::Span<const char *> required_device_extensions,
                      blender::Span<const char *> optional_device_extensions)
   {
@@ -585,6 +583,14 @@ struct GHOST_InstanceVK {
       device.extensions.disable(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
       device.extensions.disable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
       device.extensions.disable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+
+    /* Disable ray query & acceleration structure extensions.
+     * Some drivers have issues with capture replay in RenderDoc with these specific extensions.
+     */
+    if (no_hw_rt) {
+      device.extensions.disable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+      device.extensions.disable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     }
 
 #ifdef _WIN32
@@ -659,6 +665,14 @@ struct GHOST_InstanceVK {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
     buffer_device_address_features.bufferDeviceAddress = VK_TRUE;
     feature_struct_ptr.push_back(&buffer_device_address_features);
+
+    /* Enable separate depth stencil layouts. */
+    VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures separate_depth_stencil_layouts_features =
+        {};
+    separate_depth_stencil_layouts_features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+    separate_depth_stencil_layouts_features.separateDepthStencilLayouts = VK_TRUE;
+    feature_struct_ptr.push_back(&separate_depth_stencil_layouts_features);
 
     /* Enable provoking vertex if available. */
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_features = {};
@@ -927,7 +941,6 @@ GHOST_ContextVK::GHOST_ContextVK(const GHOST_ContextParams &context_params,
       render_frame_(0),
       use_hdr_swapchain_(false)
 {
-  frame_data_.reserve(6);
 }
 
 GHOST_ContextVK::~GHOST_ContextVK()
@@ -1006,14 +1019,16 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferAcquire()
 
   const bool use_hdr_swapchain = hdr_info_ &&
                                  (hdr_info_->wide_gamut_enabled || hdr_info_->hdr_enabled) &&
-                                 device_vk.use_vk_ext_swapchain_colorspace;
+                                 device_vk.use_vk_ext_swapchain_colorspace &&
+                                 (supported_swapchain_usage_ & VK_IMAGE_USAGE_STORAGE_BIT);
+
   /* Decide whether we need to recreate the swapchain. Consume the dirty flag
    * atomically so other threads marking it won't race with us. */
   bool upbge_override = upbge_vsync_override_.exchange(false);
+
   if (use_hdr_swapchain != use_hdr_swapchain_ || upbge_override) {
-    /* Re-create swapchain if HDR mode was toggled in the system settings or
-     * if someone explicitly requested a recreation (e.g. swapped vsync). */
-    recreateSwapchain(use_hdr_swapchain, upbge_override);
+    /* Re-create swapchain if HDR mode was toggled in the system settings. */
+    recreateSwapchain(use_hdr_swapchain);
   }
   else {
 #ifdef WITH_GHOST_WAYLAND
@@ -1152,7 +1167,8 @@ GHOST_TSuccess GHOST_ContextVK::swapBufferRelease()
   GHOST_Frame &submission_frame_data = frame_data_[render_frame_];
   const bool use_hdr_swapchain = hdr_info_ &&
                                  (hdr_info_->wide_gamut_enabled || hdr_info_->hdr_enabled) &&
-                                 device_vk.use_vk_ext_swapchain_colorspace;
+                                 device_vk.use_vk_ext_swapchain_colorspace &&
+                                 (supported_swapchain_usage_ & VK_IMAGE_USAGE_STORAGE_BIT);
 
   GHOST_VulkanSwapChainData swap_chain_data;
   swap_chain_data.image = swapchain_image.vk_image;
@@ -1365,7 +1381,7 @@ static GHOST_TSuccess selectPresentMode(const GHOST_TVSyncModes vsync,
       /* Fallthrough to select a supported mode. */
     }
 
-    if (vsync == GHOST_kVSyncModeAuto) {
+    if (vsync == GHOST_kVSyncModeAuto || vsync == GHOST_kVSyncModeOn) {
       /* "Auto"/Adaptive: prefer MAILBOX (low-latency vblank) if available, else fallback to FIFO. */
       for (auto present_mode : presents) {
         if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
@@ -1377,12 +1393,6 @@ static GHOST_TSuccess selectPresentMode(const GHOST_TVSyncModes vsync,
       *r_presentMode = VK_PRESENT_MODE_FIFO_KHR;
       return GHOST_kSuccess;
     }
-    /* If VSync is explicitly ON, use FIFO which is guaranteed to be vblank-synced. */
-    if (vsync == GHOST_kVSyncModeOn) {
-      *r_presentMode = VK_PRESENT_MODE_FIFO_KHR;
-      return GHOST_kSuccess;
-    }
-
     /* For unset (no explicit user choice), prefer MAILBOX when available (lower latency),
      * otherwise FIFO. */
     for (auto present_mode : presents) {
@@ -1585,6 +1595,7 @@ GHOST_TSuccess GHOST_ContextVK::recreateSwapchain(bool use_hdr_swapchain, bool u
              GHOST_kFailure);
   }
 
+  supported_swapchain_usage_ = capabilities.supportedUsageFlags;
   use_hdr_swapchain_ = use_hdr_swapchain;
   render_extent_ = capabilities.currentExtent;
   render_extent_min_ = capabilities.minImageExtent;
@@ -1709,7 +1720,20 @@ GHOST_TSuccess GHOST_ContextVK::recreateSwapchain(bool use_hdr_swapchain, bool u
     create_info.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
   }
   else {
-    create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    /* Pick a supported composite alpha mode. With INHERIT, use the platform defaults
+     * as Blender does not set the blending mode through native window system commands. */
+    const VkCompositeAlphaFlagBitsKHR fallback_modes[] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+    };
+    for (VkCompositeAlphaFlagBitsKHR mode : fallback_modes) {
+      if (capabilities.supportedCompositeAlpha & mode) {
+        create_info.compositeAlpha = mode;
+        break;
+      }
+    }
     context_params_.use_alpha = false;
   }
   create_info.presentMode = present_mode;
@@ -1732,7 +1756,6 @@ GHOST_TSuccess GHOST_ContextVK::recreateSwapchain(bool use_hdr_swapchain, bool u
    * splitting the frame in flight and image specific data. */
   if (actual_image_count > frame_data_.size()) {
     CLOG_TRACE(&LOG, "Vulkan: Increasing frame data to %u frames", actual_image_count);
-    assert(actual_image_count <= frame_data_.capacity());
     frame_data_.resize(actual_image_count);
   }
   swapchain_images_.resize(actual_image_count);
@@ -2036,7 +2059,7 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
 #if 0
-    /* VK_EXT_host_image_copy isn't supported by Renderdoc and also isn't working as expected. */
+    /* VK_EXT_host_image_copy isn't supported by RenderDoc and also isn't working as expected. */
     optional_device_extensions.append(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
 #endif
 
@@ -2092,6 +2115,7 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
 
     if (!instance_vk.create_device(use_vk_ext_swapchain_colorspace,
                                    context_params_.is_debug,
+                                   context_params_.no_hw_rt,
                                    required_device_extensions,
                                    optional_device_extensions))
     {
@@ -2105,6 +2129,14 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
   render_extent_ = {0, 0};
   render_extent_min_ = {0, 0};
   surface_format_ = {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+
+  /* Setup initial supported swapchain usages. */
+  if (surface_ != VK_NULL_HANDLE) {
+    VkSurfaceCapabilitiesKHR surface_capabilities = {};
+    volk::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+        device_vk.vk_physical_device, surface_, &surface_capabilities);
+    supported_swapchain_usage_ = surface_capabilities.supportedUsageFlags;
+  }
 
   active_context_ = this;
   return GHOST_kSuccess;

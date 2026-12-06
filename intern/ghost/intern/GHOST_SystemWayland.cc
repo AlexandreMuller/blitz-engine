@@ -148,6 +148,10 @@ static bool xkb_compose_state_feed_and_get_utf8(
     xkb_state *state,
     const xkb_keycode_t key,
     char r_utf8_buf[sizeof(GHOST_TEventKeyData::utf8_buf)]);
+static void xkb_state_key_get_utf8_unterminated(
+    xkb_state *state,
+    const xkb_keycode_t key,
+    char r_utf8_buf[sizeof(GHOST_TEventKeyData::utf8_buf)]);
 
 #ifdef USE_EVENT_BACKGROUND_THREAD
 static void gwl_display_event_thread_destroy(GWL_Display *display);
@@ -1424,7 +1428,7 @@ static void gwl_seat_key_repeat_timer_fn(GHOST_ITimerTask *task, uint64_t time_m
     /* `utf8_buf` has been filled by a compose action. */
   }
   else {
-    xkb_state_key_get_utf8(seat->xkb.state, payload->key_code, utf8_buf, sizeof(utf8_buf));
+    xkb_state_key_get_utf8_unterminated(seat->xkb.state, payload->key_code, utf8_buf);
   }
 
   system->pushEvent_maybe_pending(std::make_unique<GHOST_EventKey>(
@@ -1724,6 +1728,12 @@ struct GWL_Display {
   std::vector<std::unique_ptr<const GHOST_IEvent>> events_pending;
   /** Guard against multiple threads accessing `events_pending` at once. */
   std::mutex events_pending_mutex;
+
+  /**
+   * UPBGE: set while Blender's main thread is blocked running the blenderplayer,
+   * see #GHOST_SystemWayland::setBlenderPlayerRunning. Accessed with `server_mutex` held.
+   */
+  std::atomic<bool> upbge_player_running = false;
 #endif /* USE_EVENT_BACKGROUND_THREAD */
 
   /**
@@ -1843,7 +1853,7 @@ static bool gwl_display_seat_active_set(GWL_Display *display, const GWL_Seat *se
 /** \name Internal #GWL_RegistryHandler
  * \{ */
 
-struct GWL_RegisteryAdd_Params {
+struct GWL_RegistryAdd_Params {
   uint32_t name = 0;
   /** Index within `gwl_registry_handlers`. */
   int interface_slot = 0;
@@ -1859,9 +1869,9 @@ struct GWL_RegisteryAdd_Params {
  * \param params: Various arguments needed for registration.
  */
 using GWL_RegistryHandler_AddFn = void (*)(GWL_Display *display,
-                                           const GWL_RegisteryAdd_Params &params);
+                                           const GWL_RegistryAdd_Params &params);
 
-struct GWL_RegisteryUpdate_Params {
+struct GWL_RegistryUpdate_Params {
   uint32_t name = 0;
   /** Index within `gwl_registry_handlers`. */
   int interface_slot = 0;
@@ -1878,7 +1888,7 @@ struct GWL_RegisteryUpdate_Params {
  * \param params: Various arguments needed for updating.
  */
 using GWL_RegistryHandler_UpdateFn = void (*)(GWL_Display *display,
-                                              const GWL_RegisteryUpdate_Params &params);
+                                              const GWL_RegistryUpdate_Params &params);
 
 /**
  * Remove callback for object registry.
@@ -1938,7 +1948,7 @@ struct GWL_RegistryEntry {
 };
 
 static void gwl_registry_entry_add(GWL_Display *display,
-                                   const GWL_RegisteryAdd_Params &params,
+                                   const GWL_RegistryAdd_Params &params,
                                    void *user_data)
 {
   GWL_RegistryEntry *reg = new GWL_RegistryEntry;
@@ -2069,7 +2079,7 @@ static void gwl_registry_entry_update_all(GWL_Display *display, const int interf
       continue;
     }
 
-    GWL_RegisteryUpdate_Params params{};
+    GWL_RegistryUpdate_Params params{};
     params.name = reg->name;
     params.interface_slot = reg->interface_slot;
     params.version = reg->version;
@@ -2818,7 +2828,8 @@ static bool ghost_wl_surface_commit_and_wait_for_apply(GHOST_SystemWayland *syst
 static int ghost_wl_display_event_pump_from_thread(wl_display *wl_display,
                                                    const int fd,
                                                    const int fd_stop,
-                                                   std::mutex *server_mutex)
+                                                   std::mutex *server_mutex,
+                                                   const std::atomic<bool> &upbge_player_running)
 {
   GHOST_ASSERT(fd_stop != -1, "Expected to be set");
 
@@ -2846,6 +2857,16 @@ static int ghost_wl_display_event_pump_from_thread(wl_display *wl_display,
       file_descriptor_is_io_ready_ex(
           fd, fd_stop, GWL_IOR_READ | GWL_IOR_NO_RETRY, INT32_MAX, &stop);
     }
+  }
+  else if (upbge_player_running) {
+    /* UPBGE: the main thread is blocked running the blenderplayer, it won't dispatch nor flush.
+     * Do both now instead of waiting for more input (below): the compositor may send nothing
+     * else until it gets the #xdg_wm_base.pong for a pending ping, and without it reports
+     * Blender as not responding. The queue is empty afterwards, the next iteration waits on
+     * the file descriptor, so there is no busy loop. */
+    err = wl_display_dispatch_pending(wl_display);
+    wl_display_flush(wl_display);
+    server_mutex->unlock();
   }
   else {
     server_mutex->unlock();
@@ -4082,9 +4103,12 @@ static void relative_pointer_handle_relative_motion(
   if (wl_surface *wl_surface_focus = seat->pointer.wl.surface_window) {
     CLOG_DEBUG(LOG, "relative_motion");
     GHOST_WindowWayland *win = ghost_wl_surface_user_data(wl_surface_focus);
+    /* In most cases `wl_fixed_t` values are scaled by the window: `win->wl_fixed_from_window(..)`
+     * In this case however, it's desired behavior that the mouse moves faster on outputs that
+     * use scaling, scaling here makes the pointers relative motion too slow, see: #129230. */
     const wl_fixed_t xy_next[2] = {
-        seat->pointer.xy[0] + win->wl_fixed_from_window(dx),
-        seat->pointer.xy[1] + win->wl_fixed_from_window(dy),
+        seat->pointer.xy[0] + dx,
+        seat->pointer.xy[1] + dy,
     };
     relative_pointer_handle_relative_motion_impl(seat, win, xy_next, event_ms);
   }
@@ -4502,7 +4526,7 @@ static void data_device_handle_drop(void *data, wl_data_device * /*wl_data_devic
     }
   }
 
-  CLOG_DEBUG(LOG, "drop mime_recieve=%s", mime_receive);
+  CLOG_DEBUG(LOG, "drop mime_receive=%s", mime_receive);
 
   auto read_drop_data_fn = [](GWL_Seat *const seat,
                               GWL_DataOffer *data_offer,
@@ -6853,6 +6877,19 @@ static bool xkb_compose_state_feed_and_get_utf8(
 }
 
 /**
+ * Like #xkb_state_key_get_utf8, without the null terminator when all bytes are used.
+ */
+static void xkb_state_key_get_utf8_unterminated(
+    xkb_state *state,
+    const xkb_keycode_t key,
+    char r_utf8_buf[sizeof(GHOST_TEventKeyData::utf8_buf)])
+{
+  char utf8_buf_terminated[sizeof(GHOST_TEventKeyData::utf8_buf) + 1] = {'\0'};
+  xkb_state_key_get_utf8(state, key, utf8_buf_terminated, sizeof(utf8_buf_terminated));
+  memcpy(r_utf8_buf, utf8_buf_terminated, sizeof(GHOST_TEventKeyData::utf8_buf));
+}
+
+/**
  * \note Caller must lock `timer_mutex`.
  */
 static void keyboard_handle_key_repeat_cancel(GWL_Seat *seat)
@@ -6997,7 +7034,7 @@ static void keyboard_handle_key(void *data,
       /* `utf8_buf` has been filled by a compose action. */
     }
     else {
-      xkb_state_key_get_utf8(seat->xkb.state, key_code, utf8_buf, sizeof(utf8_buf));
+      xkb_state_key_get_utf8_unterminated(seat->xkb.state, key_code, utf8_buf);
     }
   }
 
@@ -8029,8 +8066,7 @@ static CLG_LogRef LOG_WL_REGISTRY = {"ghost.wl.handle.registry"};
 
 /* #GWL_Display.wl_compositor */
 
-static void gwl_registry_compositor_add(GWL_Display *display,
-                                        const GWL_RegisteryAdd_Params &params)
+static void gwl_registry_compositor_add(GWL_Display *display, const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 3u, 6u);
 
@@ -8050,7 +8086,7 @@ static void gwl_registry_compositor_remove(GWL_Display *display,
 /* #GWL_Display.wl_subcompositor */
 
 static void gwl_registry_subcompositor_add(GWL_Display *display,
-                                           const GWL_RegisteryAdd_Params &params)
+                                           const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8070,7 +8106,7 @@ static void gwl_registry_subcompositor_remove(GWL_Display *display,
 /* #GWL_Display.xdg_decor.shell */
 
 static void gwl_registry_xdg_wm_base_add(GWL_Display *display,
-                                         const GWL_RegisteryAdd_Params &params)
+                                         const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 6u);
 
@@ -8096,7 +8132,7 @@ static void gwl_registry_xdg_wm_base_remove(GWL_Display *display,
 /* #GWL_Display.xdg_decor.manager */
 
 static void gwl_registry_xdg_decoration_manager_add(GWL_Display *display,
-                                                    const GWL_RegisteryAdd_Params &params)
+                                                    const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8121,7 +8157,7 @@ static void gwl_registry_xdg_decoration_manager_remove(GWL_Display *display,
 /* #GWL_Display.xdg_output_manager */
 
 static void gwl_registry_xdg_output_manager_add(GWL_Display *display,
-                                                const GWL_RegisteryAdd_Params &params)
+                                                const GWL_RegistryAdd_Params &params)
 {
   /* NOTE(@ideasman42): only version 3 and over is well supported.
    * Support version 1 so GNOME-32 (on the build-bots Rocky8) can be used.
@@ -8143,7 +8179,7 @@ static void gwl_registry_xdg_output_manager_remove(GWL_Display *display,
 
 /* #GWL_Display.wl_output */
 
-static void gwl_registry_wl_output_add(GWL_Display *display, const GWL_RegisteryAdd_Params &params)
+static void gwl_registry_wl_output_add(GWL_Display *display, const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 2u, 4u);
 
@@ -8159,7 +8195,7 @@ static void gwl_registry_wl_output_add(GWL_Display *display, const GWL_Registery
   gwl_registry_entry_add(display, params, static_cast<void *>(output));
 }
 static void gwl_registry_wl_output_update(GWL_Display *display,
-                                          const GWL_RegisteryUpdate_Params &params)
+                                          const GWL_RegistryUpdate_Params &params)
 {
   GWL_Output *output = static_cast<GWL_Output *>(params.user_data);
   if (display->xdg.output_manager) {
@@ -8208,7 +8244,7 @@ static void gwl_registry_wl_output_remove(GWL_Display *display,
 /* #GWL_Display.wp_color_manager */
 
 static void gwl_registry_wp_color_manager_add(GWL_Display *display,
-                                              const GWL_RegisteryAdd_Params &params)
+                                              const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
   ColorManagerV1Data *data = new ColorManagerV1Data();
@@ -8235,7 +8271,7 @@ static void gwl_registry_wp_color_manager_remove(GWL_Display *display,
 
 /* #GWL_Display.seats */
 
-static void gwl_registry_wl_seat_add(GWL_Display *display, const GWL_RegisteryAdd_Params &params)
+static void gwl_registry_wl_seat_add(GWL_Display *display, const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 5u, 9u);
 
@@ -8257,7 +8293,7 @@ static void gwl_registry_wl_seat_add(GWL_Display *display, const GWL_RegisteryAd
   has_wl_trackpad_physical_direction = version >= 9;
 }
 static void gwl_registry_wl_seat_update(GWL_Display *display,
-                                        const GWL_RegisteryUpdate_Params &params)
+                                        const GWL_RegistryUpdate_Params &params)
 {
   GWL_Seat *seat = static_cast<GWL_Seat *>(params.user_data);
 
@@ -8427,7 +8463,7 @@ static void gwl_registry_wl_seat_remove(GWL_Display *display, void *user_data, c
 
 /* #GWL_Display.wl_shm */
 
-static void gwl_registry_wl_shm_add(GWL_Display *display, const GWL_RegisteryAdd_Params &params)
+static void gwl_registry_wl_shm_add(GWL_Display *display, const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8447,7 +8483,7 @@ static void gwl_registry_wl_shm_remove(GWL_Display *display,
 /* #GWL_Display.wl_data_device_manager */
 
 static void gwl_registry_wl_data_device_manager_add(GWL_Display *display,
-                                                    const GWL_RegisteryAdd_Params &params)
+                                                    const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 3u, 3u);
 
@@ -8467,7 +8503,7 @@ static void gwl_registry_wl_data_device_manager_remove(GWL_Display *display,
 /* #GWL_Display.wp_tablet_manager */
 
 static void gwl_registry_wp_tablet_manager_add(GWL_Display *display,
-                                               const GWL_RegisteryAdd_Params &params)
+                                               const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8487,7 +8523,7 @@ static void gwl_registry_wp_tablet_manager_remove(GWL_Display *display,
 /* #GWL_Display.wp_relative_pointer_manager */
 
 static void gwl_registry_wp_relative_pointer_manager_add(GWL_Display *display,
-                                                         const GWL_RegisteryAdd_Params &params)
+                                                         const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8508,7 +8544,7 @@ static void gwl_registry_wp_relative_pointer_manager_remove(GWL_Display *display
 /* #GWL_Display.wp_pointer_constraints */
 
 static void gwl_registry_wp_pointer_constraints_add(GWL_Display *display,
-                                                    const GWL_RegisteryAdd_Params &params)
+                                                    const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8528,7 +8564,7 @@ static void gwl_registry_wp_pointer_constraints_remove(GWL_Display *display,
 /* #GWL_Display.wp_pointer_gestures */
 
 static void gwl_registry_wp_pointer_gestures_add(GWL_Display *display,
-                                                 const GWL_RegisteryAdd_Params &params)
+                                                 const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 3u, 3u);
 
@@ -8551,7 +8587,7 @@ static void gwl_registry_wp_pointer_gestures_remove(GWL_Display *display,
 /* #GWL_Display.xdg_activation */
 
 static void gwl_registry_xdg_activation_add(GWL_Display *display,
-                                            const GWL_RegisteryAdd_Params &params)
+                                            const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8592,7 +8628,7 @@ static const xdg_toplevel_icon_manager_v1_listener xdg_toplevel_icon_manager_lis
 };
 
 static void gwl_registry_xdg_toplevel_icon_manager_add(GWL_Display *display,
-                                                       const GWL_RegisteryAdd_Params &params)
+                                                       const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8615,7 +8651,7 @@ static void gwl_registry_xdg_toplevel_icon_manager_remove(GWL_Display *display,
 /* #GWL_Display.wp_fractional_scale_manger */
 
 static void gwl_registry_wp_fractional_scale_manager_add(GWL_Display *display,
-                                                         const GWL_RegisteryAdd_Params &params)
+                                                         const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8636,7 +8672,7 @@ static void gwl_registry_wp_fractional_scale_manager_remove(GWL_Display *display
 /* #GWL_Display.wl_viewport */
 
 static void gwl_registry_wp_viewporter_add(GWL_Display *display,
-                                           const GWL_RegisteryAdd_Params &params)
+                                           const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8656,7 +8692,7 @@ static void gwl_registry_wp_viewporter_remove(GWL_Display *display,
 /* #GWL_Display.wp_primary_selection_device_manager */
 
 static void gwl_registry_wp_primary_selection_device_manager_add(
-    GWL_Display *display, const GWL_RegisteryAdd_Params &params)
+    GWL_Display *display, const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8683,7 +8719,7 @@ static void gwl_registry_wp_primary_selection_device_manager_remove(GWL_Display 
 /* #GWL_Display.wp_text_input_manager */
 
 static void gwl_registry_wp_text_input_manager_add(GWL_Display *display,
-                                                   const GWL_RegisteryAdd_Params &params)
+                                                   const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8705,7 +8741,7 @@ static void gwl_registry_wp_text_input_manager_remove(GWL_Display *display,
 /* #GWL_Display.wp_cursor_shape_manager */
 
 static void gwl_registry_wp_cursor_shape_manager_add(GWL_Display *display,
-                                                     const GWL_RegisteryAdd_Params &params)
+                                                     const GWL_RegistryAdd_Params &params)
 {
   const uint version = GWL_IFACE_VERSION_CLAMP(params.version, 1u, 1u);
 
@@ -8918,7 +8954,7 @@ static void global_handle_add(void *data,
     const GWL_RegistryEntry *registry_entry_prev = display->registry_entry;
 
     /* The interface name that is ensured not to be freed. */
-    GWL_RegisteryAdd_Params params{};
+    GWL_RegistryAdd_Params params{};
     params.name = name;
     params.interface_slot = interface_slot;
     params.version = version;
@@ -9004,7 +9040,9 @@ static void *gwl_display_event_thread_fn(void *display_voidp)
 
   /* Wait for events, this thread is dedicated to event handling.
    * Ends via `fd_stop`, see #gwl_display_event_thread_destroy. */
-  while (ghost_wl_display_event_pump_from_thread(wl_display, fd, fd_stop, server_mutex) != -1) {
+  while (ghost_wl_display_event_pump_from_thread(
+             wl_display, fd, fd_stop, server_mutex, display->upbge_player_running) != -1)
+  {
     /* Pass. */
   }
 
@@ -9335,6 +9373,23 @@ bool GHOST_SystemWayland::processEvents(bool waitForEvent)
   }
 
   return any_processed;
+}
+
+void GHOST_SystemWayland::setBlenderPlayerRunning(const bool running)
+{
+#ifdef USE_EVENT_BACKGROUND_THREAD
+  std::lock_guard lock_server_guard{*server_mutex};
+  display_->upbge_player_running = running;
+  if (running) {
+    /* The main thread is about to block: answer what it already read (dispatch) or queued
+     * (flush), e.g. the ping sent for the click that launched the player. From here on the
+     * event thread does both, see #ghost_wl_display_event_pump_from_thread. */
+    wl_display_dispatch_pending(display_->wl.display);
+    wl_display_flush(display_->wl.display);
+  }
+#else
+  (void)running;
+#endif
 }
 
 bool GHOST_SystemWayland::setConsoleWindowState(GHOST_TConsoleWindowState /*action*/)

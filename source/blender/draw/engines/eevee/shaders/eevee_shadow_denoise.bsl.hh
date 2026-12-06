@@ -183,7 +183,7 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
   float scene_z = view.point_screen_to_view(float3(uv, depth)).z;
 
   /* Reprojection using per-pixel velocity (object + camera motion). UV space motion. */
-  float4 motion = cam_vel.resolve(views, srt.vector_tx, texel, depth);
+  float4 motion = cam_vel.resolve_local(views, srt.vector_tx, texel, depth);
   float2 history_co = (float2(texel) + 0.5f) + motion.xy * extent;
   float velocity_px = length(motion.xy * extent);
 
@@ -201,7 +201,7 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
     if (bin < srt.closure_count) {
       int3 out_texel = int3(texel, bin);
 
-      ClosureUndetermined closure = reader.read_bin(texel, uchar(bin));
+      BsdfClosure closure = reader.read_bin(texel, uchar(bin));
       if (closure.type == CLOSURE_NONE_ID) {
         /* No surface data for this bin: invalidate the history so stale data is never reused. */
         imageStore(srt.out_history_img, out_texel, float4(0.0f));
@@ -363,7 +363,7 @@ void atrous_main([[resource_table]] DenoiseAtrous &srt,
   for (int bin = 0; bin < 3; bin++) [[unroll]] {
     /* NOTE: Do not use [[static_branch]] here. See temporal_main. */
     if (bin < srt.closure_count) {
-      ClosureUndetermined center_closure = reader.read_bin(texel, uchar(bin));
+      BsdfClosure center_closure = reader.read_bin(texel, uchar(bin));
       /* NOTE: Do not use `continue` here: the unrolled loop body is straight-line code in
        * the generated GLSL and the translator rejects it. */
       if (center_closure.type != CLOSURE_NONE_ID) {
@@ -417,7 +417,7 @@ void atrous_main([[resource_table]] DenoiseAtrous &srt,
                 /* Background. */
                 continue;
               }
-              ClosureUndetermined sample_closure = reader.read_bin(sample_texel, uchar(bin));
+              BsdfClosure sample_closure = reader.read_bin(sample_texel, uchar(bin));
               if (sample_closure.type == CLOSURE_NONE_ID) {
                 continue;
               }

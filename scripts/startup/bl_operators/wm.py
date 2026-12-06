@@ -2212,6 +2212,17 @@ class WM_OT_properties_context_change(Operator):
     )
 
     def execute(self, context):
+        from bl_ui.space_properties import tabs_attr_infos
+
+        show_properties_attr_name = next(
+            (attr_name for attr_name, _, context_name in tabs_attr_infos
+             if context_name == self.context),
+            None,
+        )
+
+        if show_properties_attr_name:
+            setattr(context.space_data, show_properties_attr_name, True)
+
         context.space_data.context = self.context
         return {'FINISHED'}
 
@@ -2327,7 +2338,13 @@ class WM_OT_blenderplayer_start(Operator):
         # finish the call with the path to the blend file
         args.append(filepath)
 
-        subprocess.call(args)
+        # Blender stays blocked while the player runs. Keep the compositor answered meanwhile
+        # (Wayland) and drop the input its windows received once the player exits.
+        bpy.ops.view3d.game_player_running(running=True)
+        try:
+            subprocess.call(args)
+        finally:
+            bpy.ops.view3d.game_player_running(running=False)
         os.remove(filepath)
         return {'FINISHED'}
 
@@ -2735,7 +2752,7 @@ class WM_OT_toolbar_prompt(Operator):
             properties = item.properties
             idname = item.idname
             if idname == "wm.tool_set_by_id":
-                tool_idname = properties["name"]
+                tool_idname = properties.name
                 name = tool_map_id_to_label[tool_idname]
                 name = name.replace("Annotate ", "")
             else:
@@ -2766,7 +2783,7 @@ class WM_OT_toolbar_prompt(Operator):
             idname = item.idname
             properties = item.properties
             if idname == "wm.tool_set_by_id":
-                tool_idname = properties["name"]
+                tool_idname = properties.name
                 bpy.ops.wm.tool_set_by_id(name=tool_idname)
 
             context.workspace.status_text_set(None)
@@ -3591,6 +3608,7 @@ class WM_MT_splash_quick_setup(Menu):
 
 class WM_MT_splash_project(Menu):
     bl_label = "Project"
+    bl_translation_context = i18n_contexts.editor_preferences
 
     def draw(self, context):
         layout = self.layout

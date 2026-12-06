@@ -35,6 +35,7 @@
 #include "BLI_fftw.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
 #include "BLI_system.hh"
 #include "BLI_task_c.hh"
 #include "BLI_threads.hh"
@@ -48,6 +49,7 @@
 #include "BKE_context.hh"
 #include "BKE_cpp_types.hh"
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_idtype.hh"
 #include "BKE_material.hh"
 #include "BKE_modifier.hh"
@@ -120,10 +122,6 @@
 /* Environment is not available in macOS shared libraries. */
 #  include <crt_externs.h>
 char **environ = nullptr;
-#endif
-
-#if defined(WITH_TBB_MALLOC) && defined(__linux__)
-#  include <tbb/scalable_allocator.h>
 #endif
 
 #include "creator_intern.h" /* Own include. */
@@ -403,11 +401,6 @@ int main(int argc,
   }
 #endif
 
-#if defined(WITH_TBB_MALLOC) && defined(__linux__)
-  /* Enable huge pages for performance. */
-  scalable_allocation_mode(TBBMALLOC_USE_HUGE_PAGES, 1);
-#endif
-
   /* NOTE: Special exception for guarded allocator type switch:
    *       we need to perform switch from lock-free to fully
    *       guarded allocator before any allocation happened.
@@ -437,8 +430,8 @@ int main(int argc,
     }
     else {
       const char *unknown = "date-unknown";
-      STRNCPY(build_commit_date, unknown);
-      STRNCPY(build_commit_time, unknown);
+      STRNCPY_UTF8(build_commit_date, unknown);
+      STRNCPY_UTF8(build_commit_time, unknown);
     }
   }
 #endif
@@ -507,6 +500,7 @@ int main(int argc,
   fn::multi_function::register_common_functions();
   compositor::init();
   BKE_idtype_init();
+  IDP_struct_type_init();
   BKE_modifier_init();
   seq::modifiers_init();
   BKE_shaderfx_init();
@@ -697,8 +691,6 @@ int main(int argc,
 
     /* Not supported, although it could be made to work if needed. */
     BLI_assert(app_state.main_arg_deferred == nullptr);
-
-    WM_init_project_on_startup(C);
 
     /* Shows the splash as needed. */
     WM_init_splash_on_startup(C);

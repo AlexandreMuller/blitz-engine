@@ -45,6 +45,8 @@
 #include "BKE_lib_remap.hh"
 #include "BKE_screen.hh"
 
+#include "BLI_string_utf8.hh"
+
 #include "ED_screen.hh"
 #include "ED_space_api.hh"
 
@@ -323,9 +325,9 @@ static void logic_blend_read_data(BlendDataReader *reader, SpaceLink *sl)
 //  BLO_read_id_address(reader, parent_id, &slogic->gpd);
 //}
 
-static void logic_blend_write(BlendWriter *writer, SpaceLink *sl)
+static void logic_blend_write(ScreenBlendWriteData &logic_writer, SpaceLink *sl)
 {
-  writer->write_struct_cast<SpaceLogic>(sl);
+  logic_writer.writer->write_struct_cast<SpaceLogic>(sl);
 }
 
 /* only called once, from space/spacetypes.c */
@@ -335,7 +337,8 @@ void ED_spacetype_logic()
   ARegionType *art;
 
   st->spaceid = SPACE_LOGIC;
-  strncpy(st->name, "Logic", BKE_ST_MAXNAME);
+  STRNCPY_UTF8(st->name, "Logic");
+  st->struct_size = sizeof(SpaceLogic);
 
   st->create = logic_new;
   st->free = logic_free;

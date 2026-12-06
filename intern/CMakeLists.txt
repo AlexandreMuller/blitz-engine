@@ -2,7 +2,6 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-add_subdirectory(atomic)
 add_subdirectory(clog)
 add_subdirectory(ghost)
 add_subdirectory(guardedalloc)
@@ -22,6 +21,10 @@ endif()
 
 if (WITH_GAMEENGINE_BPPLAYER)
   add_subdirectory(spindle)
+endif()
+
+if(WITH_GAMEENGINE_BINARYCRYPT)
+  add_subdirectory(binarycrypt)
 endif()
 
 if(WITH_MOD_REMESH)
@@ -94,4 +97,8 @@ endif()
 
 if(WITH_MESHOPTIMIZER)
   add_subdirectory(meshoptimizer_bridge)
+endif()
+
+if(WITH_KTX)
+  add_subdirectory(ktx_bridge)
 endif()

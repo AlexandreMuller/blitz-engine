@@ -102,6 +102,7 @@
 #include "DRW_engine.hh"
 #include "ED_asset.hh"
 #include "ED_datafiles.h"
+#include "ED_geometry.hh"
 #include "ED_gpencil_legacy.hh"
 #include "ED_grease_pencil.hh"
 #include "ED_keyframing.hh"
@@ -159,6 +160,10 @@ extern "C" int GHOST_HACK_getFirstFile(char buf[]);
 #  include "SpindleEncryption.h"
 #endif  // WITH_GAMEENGINE_BPPLAYER
 
+#ifdef WITH_GAMEENGINE_BINARYCRYPT
+#  include "BC_binarycrypt.hh"
+#endif
+
 using namespace blender;
 
 namespace blender {
@@ -190,6 +195,19 @@ static void mem_error_cb(const char *errorStr)
 {
   fprintf(stderr, "%s", errorStr);
   fflush(stderr);
+}
+
+/* Report the memory blocks that are still allocated when the player exits.
+ * Registered through #atexit at the very beginning of `main()`. */
+static void player_exit_leak_report()
+{
+  const int totblock = MEM_get_memory_blocks_in_use();
+  if (totblock != 0) {
+    CM_Error("totblock: " << totblock);
+    MEM_set_error_callback(mem_error_cb);
+    /* No-op with the lock-free allocator; prints every leaked block with `-d memory`. */
+    MEM_printmemlist();
+  }
 }
 
 #ifdef WIN32
@@ -519,7 +537,7 @@ static void usage(const std::string &program, bool isBlenderPlayer)
       CM_Message("usage:   " << program << " [--options] " << example_filename << std::endl);
   CM_Message("Available options are: [-w [w h l t]] [-f [fw fh fb ff]] "
              << consoleoption << "[-g gamengineoptions] "
-             << "[-s stereomode] [-m aasamples]");
+             << "[-s stereomode] [-m aasamples] [-t title]");
   CM_Message("Optional parameters must be passed in order.");
   CM_Message("Default values are set in the blend file." << std::endl);
   CM_Message("  -h: Prints this command summary" << std::endl);
@@ -557,6 +575,7 @@ static void usage(const std::string &program, bool isBlenderPlayer)
   CM_Message("  -m: maximum anti-aliasing (eg. 2,4,8,16)" << std::endl);
   CM_Message("  -n: maximum anisotropic filtering (eg. 2,4,8,16)" << std::endl);
   CM_Message("  -i: parent window's blender::ID" << std::endl);
+  CM_Message("  -t: window title (default: the editor's title for the file)" << std::endl);
 #ifdef _WIN32
   CM_Message("  -c: keep console window open" << std::endl);
 #endif
@@ -571,6 +590,7 @@ static void usage(const std::string &program, bool isBlenderPlayer)
   CM_Message("       show_framerate                 0         Show the frame rate");
   CM_Message("       show_properties                0         Show debug properties");
   CM_Message("       show_profile                   0         Show profiling information");
+  CM_Message("       show_physics                   0         Show physics shapes");
   CM_Message("       show_bounding_box              0         Show debug bounding box volume");
   CM_Message("       show_armatures                 0         Show debug armatures");
   CM_Message("       show_camera_frustum            0         Show debug camera frustum volume");
@@ -800,6 +820,8 @@ int main(int argc,
   int validArguments = 0;
   bool samplesParFound = false;
   std::string pythonControllerFile;
+  /* -t: the window keeps this title for the whole run, whichever file is loaded. */
+  std::string windowTitle;
   uint16_t aasamples = 0;
   int alphaBackground = 0;
 
@@ -838,6 +860,32 @@ int main(int argc,
 #  endif /* __alpha__ */
 #endif   /* __linux__ */
 
+  /* The guarded allocator must be selected before any allocation, and the parsing
+   * loop below runs after many sub-systems have already allocated. Detect `-d memory`
+   * here first, matching what `creator.cc` does for Blender. */
+  bool memory_debug_early = false;
+  for (i = 1; (i + 1) < argc; i++) {
+    if (strcmp(argv[i], "-d") == 0 && strcmp(argv[i + 1], "memory") == 0) {
+      memory_debug_early = true;
+      break;
+    }
+  }
+  if (memory_debug_early) {
+    printf("Switching to fully guarded memory allocator.\n");
+    MEM_use_guarded_allocator();
+
+    MEM_set_memory_debug();
+#ifndef NDEBUG
+    BLI_mempool_set_memory_debug();
+#endif
+  }
+
+  /* Report at process exit rather than the end of `main()`: the statics created at
+   * run-time are only destroyed after `main()` returns, and would wrongly be counted
+   * as leaks. Registered first, this handler runs last, after those destructors.
+   * Only `CM_*` messages may be used here (they use `std::cout`, CLG is shut down). */
+  atexit(player_exit_leak_report);
+
   //GPU_backend_type_selection_set(GPU_BACKEND_VULKAN);
 
   blender::BlendFileData *bfd = nullptr;
@@ -862,6 +910,11 @@ int main(int argc,
 
   BKE_blender_globals_init(); /* blender.c */
   G.is_blenderplayer = true;
+
+#ifdef WITH_GAMEENGINE_BINARYCRYPT
+  /* Receive the key from the launcher before Python starts and before any file is read. */
+  BC_runtime_init_from_launcher();
+#endif
 
   MEM_CacheLimiter_set_disabled(true);
 
@@ -1086,7 +1139,7 @@ int main(int argc,
   const std::optional<std::string> cfgdir = BKE_appdir_folder_id(BLENDER_USER_CONFIG, nullptr);
   if (cfgdir.has_value()) {
     BLI_path_join(
-        filepath_userdef, sizeof(filepath_userdef), cfgdir->c_str(), BLENDER_USERPREF_FILE);
+        filepath_userdef, cfgdir->c_str(), BLENDER_USERPREF_FILE);
 
     /* load preferences */
     if (BLI_exists(filepath_userdef)) {
@@ -1100,6 +1153,10 @@ int main(int argc,
 
   BKE_blender_userdef_data_set_and_free(userdef);
   userdef = nullptr;
+
+  blender::ui::init_userdef();
+  blender::ui::theme::init_default();
+  blender::ui::init();
 
   GPU_backend_type_selection_set(GPUBackendType(U.gpu_backend));
 
@@ -1209,10 +1266,13 @@ int main(int argc,
           else if (strcmp(argv[i], "memory") == 0) {
             G.debug |= G_DEBUG;
 
-            CM_Debug("Switching to fully guarded memory allocator.");
-            MEM_use_guarded_allocator();
+            /* Already switched before any allocation, see the start of `main()`. */
+            if (!memory_debug_early) {
+              CM_Debug("Switching to fully guarded memory allocator.");
+              MEM_use_guarded_allocator();
 
-            MEM_set_memory_debug();
+              MEM_set_memory_debug();
+            }
 #ifndef NDEBUG
             BLI_mempool_set_memory_debug();
 #endif
@@ -1350,6 +1410,17 @@ int main(int argc,
           pythonControllerFile = argv[i++];
           break;
         }
+        case 't': {
+          ++i;
+          if ((i + 1) <= validArguments) {
+            windowTitle = argv[i++];
+          }
+          else {
+            error = true;
+            CM_Error("no argument supplied for -t");
+          }
+          break;
+        }
         default:  // not recognized
         {
           CM_Warning("unknown argument: " << argv[i++]);
@@ -1361,6 +1432,14 @@ int main(int argc,
       i++;
     }
   }
+
+#ifdef WITH_GAMEENGINE_BINARYCRYPT
+  /* A protected game must not run external Python with access to its decrypted data. */
+  if (BC_runtime_has_key() && !pythonControllerFile.empty()) {
+    CM_Warning("-p is disabled for protected games, ignoring: " << pythonControllerFile);
+    pythonControllerFile.clear();
+  }
+#endif
 
   if ((windowWidth < kMinWindowWidth) || (windowHeight < kMinWindowHeight)) {
     error = true;
@@ -1389,6 +1468,7 @@ int main(int argc,
       system = GHOST_ISystem::getSystem();
       GPU_backend_ghost_system_set(system);
       WM_set_g_system_blenderplayer(system);
+      WM_window_blenderplayer_csd_update(); // Before window creation and after system creation for wayland
       BLI_assert(system);
 
       if (!fullScreenWidth || !fullScreenHeight)
@@ -1411,7 +1491,7 @@ int main(int argc,
 
         get_filename(argc_py_clamped, argv, filename);
         if (filename[0])
-          BLI_path_abs_from_cwd(filename, sizeof(filename));
+          BLI_path_abs_from_cwd(filename);
 
         // fill the GlobalSettings with the first scene files
         // those may change during the game and persist after using Game Actuator
@@ -1502,7 +1582,7 @@ int main(int argc,
                  * else this is causing issues with globalDict. (youle)
                  */
                 char *blend_name = bfd->main->filepath;
-                BLI_path_extension_ensure(blend_name, FILE_MAX, ".blend");
+                BLI_path_extension_ensure(MutableCStr(blend_name, FILE_MAX), ".blend");
 
                 KX_SetOrigPath(blend_name);
               }
@@ -1569,6 +1649,13 @@ int main(int argc,
               }
             }
 
+            if (fullScreen) {
+              WM_init_state_fullscreen_set();
+            }
+            else {
+              WM_init_state_normal_set();
+            }
+
             if (!samplesParFound)
               aasamples = scene->gm.aasamples;
 
@@ -1633,6 +1720,9 @@ int main(int argc,
                 else {
                   title = "blenderplayer";
                 }
+                if (!windowTitle.empty()) {
+                  title = windowTitle;
+                }
 #ifdef WIN32
                 if (scr_saver_mode == SCREEN_SAVER_MODE_PREVIEW) {
                   window = startScreenSaverPreview(system, scr_saver_hwnd, stereoWindow);
@@ -1661,6 +1751,13 @@ int main(int argc,
             blender::wmWindow *win = wm->windows.first();
             CTX_wm_manager_set(C, wm);
             CTX_wm_window_set(C, win);
+
+            if (fullScreen) {
+              win->windowstate = GHOST_kWindowStateFullScreen;
+            }
+            else {
+              win->windowstate = GHOST_kWindowStateNormal;
+            }
             InitBlenderContextVariables(C);
             if (first_time_window) {
               /* UI styles/fonts must be initialized before WM_check(): screen initialization
@@ -1674,6 +1771,11 @@ int main(int argc,
             }
             wm_window_ghostwindow_blenderplayer_ensure(wm, win, window, first_time_window);
             WM_check(C);
+            /* WM_check gives the window the editor's title ("* file [path] - UPBGE version"),
+             * again for every file loaded: put back the one asked for. */
+            if (!windowTitle.empty()) {
+              WM_window_title_set(win, windowTitle.c_str());
+            }
             InitBlenderContextVariables(C);
 
             /* Get rid of windows which are not the 3D view windows */
@@ -1690,6 +1792,7 @@ int main(int argc,
               BPY_python_start(C, argc, (const char **)argv);
               CTX_py_init_set(C, true);
 #  endif /*WITH_PYTHON*/
+              WM_init_gpu_offscreen();
               /* Set Viewport render mode and shading type for the whole runtime */
               useViewportRender = scene->gm.flag & GAME_USE_VIEWPORT_RENDER;
               shadingTypeRuntime = GetShadingTypeRuntime(C);
@@ -1869,7 +1972,9 @@ int main(int argc,
   BKE_tracking_clipboard_free();
   BKE_mask_clipboard_free();
   BKE_vfont_clipboard_free();
-  blender::ed::greasepencil::clipboard_free();
+  ed::greasepencil::clipboard_free();
+  ed::greasepencil::keyframe_clipboard_free();
+  ed::geometry::node_group_operator_static_eval_log_free();
   UV_clipboard_free();
   wm_clipboard_free();
 
@@ -1965,13 +2070,6 @@ int main(int argc,
   /* Logging cannot be called after exiting (#CLOG_INFO, #CLOG_WARN etc will crash).
    * So postpone exiting until other sub-systems that may use logging have shut down. */
   CLG_exit();
-
-  int totblock = MEM_get_memory_blocks_in_use();
-  if (totblock != 0) {
-    CM_Error("totblock: " << totblock);
-    MEM_set_error_callback(mem_error_cb);
-    MEM_printmemlist();
-  }
 
 #ifdef WIN32
   while (argv_num) {

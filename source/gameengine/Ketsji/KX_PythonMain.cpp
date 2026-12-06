@@ -31,6 +31,7 @@
 #include "BKE_text.h"
 #include "BLI_listbase.hh"
 #include "DNA_scene_types.h"
+#include "MEM_guardedalloc.h"
 
 using namespace blender;
 

@@ -298,8 +298,7 @@ static void ntreeCompositOutputFileUniquePath(ListBaseT<bNodeSocket> *list,
       [&](const StringRef check_name) { return unique_path_unique_check(list, sock, check_name); },
       defname,
       delim,
-      sockdata->path,
-      sizeof(sockdata->path));
+      sockdata->path);
 }
 
 /* find unique EXR layer */
@@ -335,8 +334,7 @@ static void ntreeCompositOutputFileUniqueLayer(ListBaseT<bNodeSocket> *list,
       },
       defname,
       delim,
-      sockdata->layer,
-      sizeof(sockdata->layer));
+      sockdata->layer);
 }
 
 static bNodeSocket *ntreeCompositOutputFileAddSocket(bNodeTree *ntree,
@@ -406,8 +404,7 @@ static void do_versions_nodetree_multi_file_output_format_2_62_1(Scene *sce, bNo
         char basepath[FILE_MAXDIR];
 
         /* split off filename from the old path, to be used as socket sub-path */
-        BLI_path_split_dir_file(
-            old_data->name, basepath, sizeof(basepath), filename, sizeof(filename));
+        BLI_path_split_dir_file(old_data->name, basepath, filename);
 
         STRNCPY(nimf->directory, basepath);
         nimf->format = old_data->im_format;
@@ -1006,7 +1003,7 @@ static const char *node_get_static_idname(int type, int treetype)
   return "";
 }
 
-static StringRefNull node_socket_get_static_idname(bNodeSocket *sock)
+static UString node_socket_get_static_idname(bNodeSocket *sock)
 {
   switch (sock->type) {
     case SOCK_FLOAT: {
@@ -1035,10 +1032,10 @@ static StringRefNull node_socket_get_static_idname(bNodeSocket *sock)
       return *bke::node_static_socket_type(SOCK_SHADER, PROP_NONE);
     }
     default: {
-      return "";
+      return ""_ustr;
     }
   }
-  return "";
+  return ""_ustr;
 }
 
 static void do_versions_nodetree_customnodes(bNodeTree *ntree, int /*is_group*/)
@@ -1116,6 +1113,7 @@ static void do_versions_nodetree_customnodes(bNodeTree *ntree, int /*is_group*/)
                        '.',
                        offsetof(bNodeSocket, identifier),
                        sizeof(sock.identifier));
+        sock.runtime->identifier_ustr = UString(sock.identifier);
       }
       for (bNodeSocket &sock : node.outputs) {
         version_node_socket_identifier_set(sock, sock.name);
@@ -1125,6 +1123,7 @@ static void do_versions_nodetree_customnodes(bNodeTree *ntree, int /*is_group*/)
                        '.',
                        offsetof(bNodeSocket, identifier),
                        sizeof(sock.identifier));
+        sock.runtime->identifier_ustr = UString(sock.identifier);
       }
     }
     for (bNodeSocket &sock : ntree->inputs_legacy) {
@@ -1246,9 +1245,8 @@ static bNodeSocket *version_make_socket_stub(const char *idname,
   socket->flag |= SOCK_COLLAPSED;
 
   /* NOTE: technically socket values can store ref-counted ID pointers, but at this stage the
-   * refcount can be ignored. It gets recomputed after lib-linking for all ID pointers. Socket
-   * values don't have allocated data, so a simple duplication works here. */
-  socket->default_value = default_value ? MEM_dupalloc_void(default_value) : nullptr;
+   * refcount can be ignored. It gets recomputed after lib-linking for all ID pointers. */
+  socket->default_value = bke::socket_value_copy(type, default_value, false);
   socket->prop = prop ? IDP_CopyProperty(prop) : nullptr;
 
   return socket;

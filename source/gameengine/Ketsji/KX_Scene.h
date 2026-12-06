@@ -36,6 +36,7 @@
 #include <set>
 #include <vector>
 
+#include "BKE_duplilist.hh"
 #include "EXP_PyObjectPlus.h"
 #include "EXP_Value.h"
 #include "KX_PhysicsEngineEnums.h"
@@ -124,6 +125,7 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
   BL_SceneConverter *m_sceneConverter;
   std::vector<KX_GameObject *> m_kxobWithLod;
   std::map<blender::Object *, short> m_obVisibilityFlag;
+  std::set<blender::Object *> m_upbgeDupliBaseFlagsToRestore;
   bool m_collectionRemap;
   std::vector<BackupObj *> m_backupObList;
   int m_backupOverlayFlag;
@@ -138,6 +140,10 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
    */
   std::vector<std::pair<blender::ID *, blender::IDRecalcFlag>> m_idsToUpdateInAllRenderPasses;
   std::vector<std::pair<blender::ID *, blender::IDRecalcFlag>> m_idsToUpdateInOverlayPass;
+
+  std::map<blender::Object *, std::vector<KX_GameObject *>> m_upbgeDupliByBase;
+  std::map<blender::Object *, int> m_upbgeDupliNextId;
+  bool m_taaResetRequested = false;
   /*************************************************/
 
   RAS_BucketManager *m_bucketmanager;
@@ -162,8 +168,6 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
   EXP_ListValue<KX_Camera> *m_cameralist;
   /// The set of fonts for this scene
   EXP_ListValue<KX_FontObject> *m_fontlist;
-  std::vector<KX_GameObject *> m_upbgeDupliInstancesList;
-  bool m_taaResetRequested = false;
 
   SG_QList m_sghead;  // list of nodes that needs scenegraph update
                       // the Dlist is not object that must be updated
@@ -352,6 +356,8 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
   void RemoveObjFromLodObjList(KX_GameObject *gameobj);
   void BackupVisibilityFlag(blender::Object *ob, short visibilityFlag);
   void RestoreVisibilityFlag();
+  void BackupUpbgeDupliBaseFlag(blender::Object *ob);
+  void RestoreUpbgeDupliBaseFlags();
   void TagForCollectionRemap();
   KX_GameObject *GetGameObjectFromObject(blender::Object *ob);
   void BackupObjectsMatToWorld(BackupObj *back);
@@ -372,12 +378,13 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
   void OverlayPassDisableEffects(blender::Depsgraph *depsgraph,
                                  KX_Camera *kxcam,
                                  bool isOverlayPass);
-  const std::vector<KX_GameObject *> &GetDupliListVector() const
+  void RegisterUpbgeDupliInstance(blender::Object *base_orig, KX_GameObject *instance);
+  void UnregisterUpbgeDupliInstance(blender::Object *base_orig, KX_GameObject *instance);
+  void UpdateUpbgeDupliTransforms(blender::Depsgraph *depsgraph, bool is_last_render_pass);
+  const std::map<blender::Object *, std::vector<KX_GameObject *>> &GetUpbgeDupliByBase() const
   {
-    return m_upbgeDupliInstancesList;
+    return m_upbgeDupliByBase;
   }
-  void AddUpbgeDupliInstanceToList(KX_GameObject *gameobj);
-  void RemoveUpbgeDupliInstanceFromList(KX_GameObject *gameobj);
   void RequestTaaReset();
 
   void ApplyLifespan(KX_GameObject *replica, float lifespan);

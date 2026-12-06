@@ -110,6 +110,10 @@ if(WITH_TBB)
   )
 endif()
 
+if(WITH_GHOST_CSD)
+  add_definitions(-DWITH_GHOST_CSD)
+endif()
+
 if(WITH_PYTHON)
   list(APPEND INC_SYS
     ${PYTHON_INCLUDE_DIRS}
@@ -147,6 +151,13 @@ if(WITH_GAMEENGINE_BPPLAYER)
     ../../../intern/spindle
   )
   add_definitions(-DWITH_GAMEENGINE_BPPLAYER)
+endif()
+
+if(WITH_GAMEENGINE_BINARYCRYPT)
+  list(APPEND LIB
+    PRIVATE bf::intern::binarycrypt
+  )
+  add_definitions(-DWITH_GAMEENGINE_BINARYCRYPT)
 endif()
 
 if(WITH_VULKAN_METAL)

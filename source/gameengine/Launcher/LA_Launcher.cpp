@@ -50,7 +50,6 @@
 #include "KX_PythonMain.h"
 #include "LA_System.h"
 #include "LA_SystemCommandLine.h"
-#include "MEM_guardedalloc.h"
 
 #ifdef WITH_PYTHON
 #  include "Texture.h"  // For FreeAllTextures.
@@ -147,7 +146,8 @@ void LA_Launcher::InitEngine()
   bool properties = (SYS_GetCommandLineInt(syshandle, "show_properties", 0) != 0);
   bool profile = (SYS_GetCommandLineInt(syshandle, "show_profile", 0) != 0);
 
-  bool showPhysics = (gm.flag & GAME_SHOW_PHYSICS);
+  static const bool cli_physics = SYS_GetCommandLineInt(syshandle, "show_physics", 0) != 0;
+  bool showPhysics = cli_physics || (gm.flag & GAME_SHOW_PHYSICS);
   SYS_WriteCommandLineInt(syshandle, "show_physics", showPhysics);
 
   // WARNING: Fixed time is the opposite of fixed framerate.
@@ -357,6 +357,7 @@ void LA_Launcher::ExitEngine()
     m_converter = nullptr;
   }
   if (m_ketsjiEngine) {
+    KX_SetActiveEngine(nullptr);
     delete m_ketsjiEngine;
     m_ketsjiEngine = nullptr;
   }
@@ -554,6 +555,11 @@ void LA_Launcher::EngineMainLoop()
     CM_Debug("Exit Python script '" << pythonFileName << "'");
     /* The python code string owns its buffer (copied in KX_GetPythonCode, which already
      * released the temporary MEM allocation from txt_to_buf). Nothing to free here. */
+
+    /* A script ending right after requesting an exit (endGame, restartGame, startGame...)
+     * would lose it: only #EngineNextFrame propagates the request to the launcher. */
+    m_exitRequested = m_ketsjiEngine->GetExitCode();
+    m_exitString = m_ketsjiEngine->GetExitString();
   }
   else {
     pynextframestate.state = nullptr;

@@ -107,6 +107,7 @@ set(SRC
   intern/gpu_texture_pool.cc
   intern/gpu_timestamp.cc
   intern/gpu_uniform_buffer.cc
+  intern/gpu_validation.cc
   intern/gpu_vertex_buffer.cc
   intern/gpu_vertex_format.cc
   intern/gpu_vertex_format_normals.cc
@@ -220,6 +221,7 @@ set(SRC
   intern/gpu_texture_pool_private.hh
   intern/gpu_texture_private.hh
   intern/gpu_uniform_buffer_private.hh
+  intern/gpu_validation.hh
   intern/gpu_vertex_format_private.hh
 
   dummy/dummy_backend.hh
@@ -394,6 +396,7 @@ set(VULKAN_SRC
   vulkan/render_graph/nodes/vk_pipeline_data.hh
   vulkan/render_graph/nodes/vk_reset_query_pool_node.hh
   vulkan/render_graph/nodes/vk_synchronization_node.hh
+  vulkan/render_graph/nodes/vk_synchronize_readback_node.hh
   vulkan/render_graph/nodes/vk_update_buffer_node.hh
   vulkan/render_graph/nodes/vk_update_mipmaps_node.hh
   vulkan/render_graph/nodes/vk_write_timestamp_node.hh
@@ -493,7 +496,6 @@ set(LIB
   PRIVATE bf::dna
   PRIVATE bf::draw
   PRIVATE bf::imbuf
-  PRIVATE bf::intern::atomic
   PRIVATE bf::intern::clog
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::nodes
@@ -604,6 +606,8 @@ set(GLSL_SRC
   shaders/common/gpu_shader_math_matrix_normalize.bsl.hh
   shaders/common/gpu_shader_math_matrix_projection.bsl.hh
   shaders/common/gpu_shader_math_matrix_transform.bsl.hh
+  shaders/common/gpu_shader_math_octahedral.bsl.hh
+  shaders/common/gpu_shader_math_precise.bsl.hh
   shaders/common/gpu_shader_math_quaternion.bsl.hh
   shaders/common/gpu_shader_math_rotation.bsl.hh
   shaders/common/gpu_shader_math_rotation_conversion.bsl.hh
@@ -617,6 +621,7 @@ set(GLSL_SRC
   shaders/common/gpu_shader_print_lib.glsl
   shaders/common/gpu_shader_ray.bsl.hh
   shaders/common/gpu_shader_ray_utils.bsl.hh
+  shaders/common/gpu_shader_sampling.bsl.hh
   shaders/common/gpu_shader_shared_exponent.bsl.hh
   shaders/common/gpu_shader_smaa_lib.glsl
   shaders/common/gpu_shader_test_lib.bsl.hh
@@ -692,6 +697,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_normal.bsl.hh
   shaders/material/gpu_shader_material_normal_map.bsl.hh
   shaders/material/gpu_shader_material_object_info.bsl.hh
+  shaders/material/gpu_shader_material_open_pbr.bsl.hh
   shaders/material/gpu_shader_material_open_pbr_util.bsl.hh
   shaders/material/gpu_shader_material_output_aov.bsl.hh
   shaders/material/gpu_shader_material_output_material.bsl.hh
@@ -759,7 +765,6 @@ set(GLSL_SRC
 
   shaders/gpu_shader_display_fallback.bsl.hh
 
-  shaders/gpu_shader_index_gen.bsl.hh
 
   shaders/compat/gpu_shader_compat_glsl.glsl
   shaders/compat/gpu_shader_glsl_extension.glsl
@@ -993,6 +998,7 @@ if(WITH_GTESTS)
     list(APPEND TEST_SRC
       vulkan/tests/vk_data_conversion_test.cc
       vulkan/tests/vk_memory_layout_test.cc
+      vulkan/tests/vk_push_constants_test.cc
       vulkan/render_graph/tests/vk_render_graph_test_compute.cc
       vulkan/render_graph/tests/vk_render_graph_test_present.cc
       vulkan/render_graph/tests/vk_render_graph_test_render.cc

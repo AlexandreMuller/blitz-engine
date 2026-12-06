@@ -789,7 +789,7 @@ static wmEvent *rna_Window_event_add_simulate(wmWindow *win,
   /* TODO: validate NDOF. */
 
   if (unicode != nullptr) {
-    int len = BLI_str_utf8_size_or_error(unicode);
+    const int len = unicode[0] ? BLI_str_utf8_size_or_error(unicode) : -1;
     if (len == -1 || unicode[len] != '\0') {
       BKE_report(reports, RPT_ERROR, "Only a single character supported");
       return nullptr;
@@ -1817,7 +1817,7 @@ void RNA_api_asset_library_loading_status(StructRNA *srna)
       nullptr,
       0,
       "URL",
-      "The full path (not URL!) pointing to the the asset preview that should be available now");
+      "The full path (not URL!) pointing to the asset preview that should be available now");
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 
   func = RNA_def_function(srna,

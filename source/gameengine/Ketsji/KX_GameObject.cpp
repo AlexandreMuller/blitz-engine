@@ -92,6 +92,7 @@ KX_GameObject::KX_GameObject()
       m_isUpbgeDupliBase(false),      // eevee
       m_isUpbgeDupliInstance(false),    // eevee
       m_requiresDepsgraphUpdate(true), // Default to safe, will be refined after conversion.
+      m_upbgeDupliObject(nullptr),
       m_layer(0),
       m_lodManager(nullptr),
       m_currentLodLevel(0),
@@ -307,18 +308,10 @@ bool KX_GameObject::RequiresDepsgraphUpdate() const
 void KX_GameObject::TagForTransformUpdate(bool is_overlay_pass)
 {
   /* Upbge dupli bases and upbge dupli instances are unsynced from depsgraph transform updates (don't tag).
-   * - For upbge dupli bases, transform will be handled in TagForTransformUpdateEvaluated (BGE SceneGraph WorldTransform).
-   * - For upbge dupli instances, transform updates are handled in static void
-   * bge_dupli_provider(DEGObjectIterData *data) (KX_Scene) (BGE SceneGraph WorldTransform).
+   * - For upbge dupli bases, transform updates are handled in TagForTransformUpdateEvaluated.
+   * - For upbge dupli instances, transform and color updates are handled by DupliObject.
    */
   if (m_isUpbgeDupliBase || m_isUpbgeDupliInstance) {
-    if (m_isUpbgeDupliInstance) {
-      /* SG_Node::DIRTY_RENDER is used to know if an object is static or not. */
-      /* GetSGNode()->ClearDirty will be called in TagForTransformUpdateEvaluated at last render pass */
-      if (GetSGNode()->IsDirty(SG_Node::DIRTY_RENDER)) {
-        TagUpbgeDupliInstanceForTaaReset();
-      }
-    }
     return;
   }
   /* When gameobj are not upbge dupli bases or instances, transform updates are synced with depsgraph */
@@ -423,14 +416,11 @@ void KX_GameObject::TagForTransformUpdate(bool is_overlay_pass)
 /* After BKE_scene_graph_update_tagged and just before drawing loop */
 void KX_GameObject::TagForTransformUpdateEvaluated(bool is_last_render_pass)
 {
-  /* For upbge dupli instances, transform updates are handled in
-   * static void bge_dupli_provider(DEGObjectIterData *data) (KX_Scene) */
+  /* UPBGE dupli instance transforms are synchronized through their DupliObject. */
   if (m_isUpbgeDupliInstance) {
-    if (is_last_render_pass) {
-      GetSGNode()->ClearDirty(SG_Node::DIRTY_RENDER);
-    }
     return;
   }
+
   /* 1. Apply BGE SceneGraph gameobj WorldTransform to the evaluated object. (Priority to
    * SceneGraph transform by default). Exception: The transform is overridden by Depsgraph (override_game_priority).*/
   /* 2. Bump update count for upbge dupli bases because they have not been tagged in
@@ -498,9 +488,9 @@ void KX_GameObject::ReplicateBlenderObject()
 {
   blender::Object *ob = GetBlenderObject();
 
-  if (ob && ob->gameflag & OB_DUPLI_UPBGE) {
-    /* Don't do a new copy of the blender::Object if the gameobj is a dupli Base or a dupli instances
-     * All dupli instances will point to the same blender::Object (m_pBlenderObject) */
+  if (ob && ((ob->gameflag & OB_DUPLI_UPBGE) || m_pBlenderGroupObject)) {
+    /* Don't copy the blender::Object for UPBGE duplis or instance-collection members.
+     * Their DupliObject instances share m_pBlenderObject. */
     return;
   }
 
@@ -556,8 +546,10 @@ void KX_GameObject::DiscardRenderedObject()
     if (m_isUpbgeDupliInstance) {
       if (GetScene()) {
         GetScene()->RequestTaaReset();
-        GetScene()->RemoveUpbgeDupliInstanceFromList(this);
+        GetScene()->UnregisterUpbgeDupliInstance(GetBlenderObject(), this);
       }
+      delete m_upbgeDupliObject;
+      m_upbgeDupliObject = nullptr;
       m_isUpbgeDupliInstance = false;
       return;
     }
@@ -583,30 +575,21 @@ void KX_GameObject::DiscardRenderedObject()
 
 void KX_GameObject::CreateUpbgeDupliInstanceFromExisting()
 {
-  if (m_pBlenderObject && (m_pBlenderObject->gameflag & OB_DUPLI_UPBGE) == 0) {
+  if (m_pBlenderObject && (m_pBlenderObject->gameflag & OB_DUPLI_UPBGE) == 0 &&
+      !m_pBlenderGroupObject)
+  {
     return;
   }
   m_isUpbgeDupliInstance = true;
 
-  TagUpbgeDupliInstanceForTaaReset();
-
-  GetScene()->AddUpbgeDupliInstanceToList(this);
-}
-
-void KX_GameObject::TagUpbgeDupliInstanceForTaaReset()
-{
-  if (!m_isUpbgeDupliInstance) {
-    return;
+  if (m_pBlenderObject) {
+    blender::Object *base_orig = m_pBlenderObject;
+    if (base_orig) {
+      m_upbgeDupliObject = new blender::DupliObject();
+      GetScene()->RegisterUpbgeDupliInstance(base_orig, this);
+    }
   }
 
-  /* Tag dupli Base object to reset taa samples +
-   * update last_transform_update i guess - no noticeable
-   * performances loss */
-  if (GetBlenderObject()->id.recalc == 0) {
-    GetScene()->AppendToIdsToUpdate(&GetBlenderObject()->id,
-                                    ID_RECALC_TRANSFORM,
-                                    GetBlenderObject()->gameflag & OB_OVERLAY_COLLECTION);
-  }
 }
 
 void KX_GameObject::Dispose()
@@ -789,6 +772,11 @@ void KX_GameObject::SetIsReplicaObject()
 
 void KX_GameObject::SetIsUpbgeDupliBase()
 {
+  if (m_pBlenderObject && (m_pBlenderObject->gameflag & OB_DUPLI_UPBGE) == 0) {
+    GetScene()->BackupUpbgeDupliBaseFlag(m_pBlenderObject);
+    m_pBlenderObject->gameflag |= OB_DUPLI_UPBGE;
+    DEG_id_tag_update(&m_pBlenderObject->id, ID_RECALC_SYNC_TO_EVAL);
+  }
   m_isUpbgeDupliBase = true;
 }
 
@@ -5220,10 +5208,10 @@ EXP_PYMETHODDEF_DOC(
 
 EXP_PYMETHODDEF_DOC(KX_GameObject,
                     sendMessage,
-                    "sendMessage(subject, [body, to])\n"
-                    "sends a message in same manner as a message actuator"
-                    "subject = Subject of the message (string)"
-                    "body = Message body (string)"
+                    "sendMessage(subject, body='', to='')\n"
+                    "sends a message in same manner as a message actuator.\n"
+                    "subject = Subject of the message (string)\n"
+                    "body = Message body (string)\n"
                     "to = Name of object to send the message to")
 {
   char *subject;
