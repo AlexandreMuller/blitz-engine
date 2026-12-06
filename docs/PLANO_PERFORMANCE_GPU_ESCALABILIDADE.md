@@ -22,7 +22,7 @@ gargalo.
 | 0 — 3.1 câmera | PARCIAL | Player standalone corrigido e medido; validação embedded continua aberta. |
 | 0 — 3.2 harness | CONCLUÍDA | Bench determinístico, JSONL e fingerprint entregues. |
 | 0 — 3.3 cenas | PARCIAL | City Street e proxy medidos; matriz completa de cenas pendente. |
-| 1 — 4.1 readbacks | PARCIAL | Teste compilado com `WITH_GTESTS=ON`; a execução GPU termina no assert de teardown do allocator (`MEM_get_memory_blocks_in_use() == 0`, `mallocn.cc:156`), ainda sem resultado válido do gate. |
+| 1 — 4.1 readbacks | PARCIAL | Testes async `read_if_ready`/`read_if_ready_once` e suítes `gpu`/`draw` passaram no build Release com `WITH_GTESTS=ON`; continuam pendentes as demais validações do bloco de readbacks. |
 | 1 — 4.2 estatísticas de sombra | CONCLUÍDA | Poll atrasado e A/B documentados; sem promessa de speedup. |
 | 2 — 5.1 componentes | CONCLUÍDA | Timestamp Vulkan e writer opt-in presentes. |
 | 2 — 5.2 requisitos | PARCIAL | Cobertura registrada; GTests e comparação de fabricante pendentes. |
@@ -34,7 +34,7 @@ gargalo.
 | 3 — 6.3 controles | PARCIAL | Knobs implementados; validação de qualidade das variantes continua aberta. |
 | 4A — sombras/B2 | NÃO INICIADA | Primeiro concluir o gate interativo de B2 e perfilar cenário móvel de sombras. |
 | 4B — raytrace/denoisers | PARCIAL | Experimentos de qualidade opt-in; falta sequência visual aprovada para adotar. |
-| 4C — geometria/LOD/instancing | EM ANDAMENTO | 4C.1/4C.2 concluídas; 4C.3 parcial, com A/B, aceite visual e validação runtime de 60/61 FPS pendentes; 4C.4 instrumentada e smoke runtime aprovado. `gpu_tests`/`blender_test` compilam, mas CTest `gpu`/`draw` falha no assert de teardown do allocator (`MEM_get_memory_blocks_in_use() == 0`, `mallocn.cc:156`); gate ainda aberto. Índices de sombra são locais; strips/fans, direct multi-view e indirect opacos permanecem inválidos. |
+| 4C — geometria/LOD/instancing | EM ANDAMENTO | 4C.1/4C.2 concluídas; 4C.3 parcial, com A/B, aceite visual e validação runtime de 60/61 FPS pendentes; 4C.4 instrumentada e gate CTest Release (`gpu`/`draw`) aprovado. A saída agora distingue slots de sombra ativos e identifica tilemap/luz/projeção/LOD no frame; falta smoke com JSONL novo para validar o fluxo em runtime. Os IDs são frame-local, não UUIDs persistentes. Depfile do `shader_tool` agora acompanha headers BSL incluídos para evitar create info desatualizado. Strips/fans indexados, direct multi-view e indirect opacos permanecem inválidos. |
 | 4D — CPU Vulkan | CONDICIONAL | Iniciar apenas se trace demonstrar CPU de record alto com GPU ociosa. |
 | 5 — qualidade adaptativa | BLOQUEADA | Aguardar aceite de otimizações estáticas da Fase 4. |
 | 6 — trabalho avançado | CONDICIONAL | Occlusion/multi-draw/hLOD dependem de gargalo residual medido. |
@@ -425,7 +425,7 @@ desempenho.
 | 4C.1 Telemetria da seleção LOD | CONCLUÍDA | Timestamps monotônicos; smoke e matriz correlacionados cobriram níveis 0/1/2 em still/translate. |
 | 4C.2 Razões de instancing e batches | CONCLUÍDA | Fixture single/shared mesh confirmou objetos→protótipos→grupos→draws; contadores são agregados por frame, sem atribuição por view. |
 | 4C.3 Authoring e validação de LOD | PARCIAL | Ferramenta, pares 0/1 e 1/2 na mesma pose, revisão visual interna e transições dinâmicas registradas; 8 repetições adicionais da troca 2→1 sem hitch GPU recorrente >33 ms; falta A/B pareado para ganho/regressão, aceite visual final e validação em runtime da correção de FPS alto. |
-| 4C.4 Triângulos de câmera e shadow views | EM ANDAMENTO | Smoke runtime na mesma `city_street_bench.blend` da 4C.3 passou: player exit 0, 114 câmera + 14.592 slots shadow válidos, 0 drops e `source_frame` associado; build Release passou. Build de testes habilitado compilou `gpu_tests`/`blender_test` (CMake Tools selecionou Debug); CTest `gpu`/`draw` e filtros focados encerram no assert de teardown `MEM_get_memory_blocks_in_use() == 0` (`mallocn.cc:156`), sem fechar o gate. Índices de sombra são locais; strips/fans, direct multi-view e indirect opacos ficam inválidos. |
+| 4C.4 Triângulos de câmera e shadow views | EM ANDAMENTO | Build Release `blender_test` e CTest Release `gpu`/`draw` passaram; o teste `eevee_shadow_finalize` valida a escrita de identidade para cada view ativa e separa os slots sem view. A saída inclui índice global do tilemap no frame, resource ID da luz, ordinal local, projeção e LOD. A identidade é frame-local. Corrigido também o depfile do `shader_tool`, que omitia headers BSL incluídos e podia deixar create info stale. O smoke anterior na mesma `city_street_bench.blend` da 4C.3 passou (114 câmera + 14.592 slots shadow válidos, 0 drops); ainda falta repetir smoke para validar os novos campos. Strips/fans não indexados usam `n-2`; indexados, direct multi-view e indirect opacos seguem inválidos. |
 
 1. **[PARCIAL] LOD discreto KX já existente:** gerar níveis offline com Decimate/Subsurf estático, configurar
    distância + histerese e preservar materiais/layouts compatíveis. Nunca executar Decimate por
