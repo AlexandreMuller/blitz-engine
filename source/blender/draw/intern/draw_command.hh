@@ -44,6 +44,7 @@ class DrawMultiBuf;
 Batch *procedural_batch_get(GPUPrimType primitive);
 bool draw_command_triangle_count_per_instance(GPUPrimType primitive_type,
                                               uint element_count,
+                                              bool is_indexed,
                                               uint &r_triangle_count);
 
 /* -------------------------------------------------------------------- */

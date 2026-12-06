@@ -26,7 +26,7 @@ struct GenerateCommand {
   [[storage(2, read)]] DrawPrototype (&prototype_buf)[];
   [[storage(3, write)]] DrawCommand (&command_buf)[];
   [[storage(DRW_RESOURCE_ID_SLOT, write)]] uint (&resource_id_buf)[];
-  [[storage(DRW_RESOURCE_ID_SLOT + 1, read_write)]] uint (&view_work_buf)[];
+  [[storage(DRW_RESOURCE_ID_SLOT + 1, read_write)]] DrawViewWorkResult (&view_work_buf)[];
 
   [[push_constant]] int prototype_len;
   [[push_constant]] int visibility_word_per_draw;
@@ -131,13 +131,13 @@ void command_gen([[resource_table]] GenerateCommand &srt,
   DrawGroup group = srt.group_buf[group_id];
 
   if (srt.visibility_word_per_draw == 0 && is_visible && srt.view_work_enabled) {
-    uint result_index = uint(srt.view_work_base) * 2u;
+    uint result_index = uint(srt.view_work_base);
     if (group.triangle_count_valid != 0u) {
-      atomicAdd(srt.view_work_buf[result_index],
+      atomicAdd(srt.view_work_buf[result_index].triangles_submitted,
                 group.triangle_count_per_instance * proto.instance_len);
     }
     else {
-      atomicAdd(srt.view_work_buf[result_index + 1u], 1u);
+      atomicAdd(srt.view_work_buf[result_index].invalid_draw_count, 1u);
     }
   }
 
@@ -178,13 +178,13 @@ void command_gen([[resource_table]] GenerateCommand &srt,
       while (word != 0u) {
         if ((word & 1u) != 0u) {
           if (srt.view_work_enabled) {
-            uint result_index = (uint(srt.view_work_base) + view_index) * 2u;
+            uint result_index = uint(srt.view_work_base) + view_index;
             if (group.triangle_count_valid != 0u) {
-              atomicAdd(srt.view_work_buf[result_index],
+              atomicAdd(srt.view_work_buf[result_index].triangles_submitted,
                         group.triangle_count_per_instance * proto.instance_len);
             }
             else {
-              atomicAdd(srt.view_work_buf[result_index + 1u], 1u);
+              atomicAdd(srt.view_work_buf[result_index].invalid_draw_count, 1u);
             }
           }
           if (srt.use_custom_ids) {

@@ -747,6 +747,7 @@ std::string TextureCopy::serialize() const
 
 bool draw_command_triangle_count_per_instance(const GPUPrimType primitive_type,
                                               const uint element_count,
+                                              const bool is_indexed,
                                               uint &r_triangle_count)
 {
   r_triangle_count = 0;
@@ -772,6 +773,11 @@ bool draw_command_triangle_count_per_instance(const GPUPrimType primitive_type,
       return true;
     case GPU_PRIM_TRI_STRIP:
     case GPU_PRIM_TRI_FAN:
+      if (is_indexed) {
+        return false;
+      }
+      r_triangle_count = element_count > 2 ? element_count - 2 : 0;
+      return true;
     case GPU_PRIM_NONE:
       return false;
   }
@@ -816,7 +822,10 @@ void DrawCommandBuf::finalize_commands(Vector<Header, 0> &headers,
     if (DRW_game_view_work_context_get().enabled) {
       uint triangle_count = 0;
       const bool triangles_valid = draw_command_triangle_count_per_instance(
-          cmd.batch->gpu_batch()->prim_type, uint(cmd.vertex_len), triangle_count);
+          cmd.batch->gpu_batch()->prim_type,
+          uint(cmd.vertex_len),
+          cmd.batch->gpu_batch()->elem != nullptr,
+          triangle_count);
       DRW_game_view_work_add_direct_triangles(uint64_t(triangle_count) * cmd.instance_len,
                                               triangles_valid);
     }
@@ -909,7 +918,11 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
                                                 batch->prim_type;
     uint triangle_count = 0;
     group.triangle_count_valid = draw_command_triangle_count_per_instance(
-                                     draw_primitive_type, uint(group.vertex_len), triangle_count) ?
+                                     draw_primitive_type,
+                                     uint(group.vertex_len),
+                                     group.desc.expand_prim_type == GPU_PRIM_NONE &&
+                                         batch->elem != nullptr,
+                                     triangle_count) ?
                                      1u :
                                      0u;
     group.triangle_count_per_instance = triangle_count;

@@ -39,9 +39,12 @@ struct TilemapFinalize {
   [[storage(4, write)]] ViewMatrices (&view_infos_buf)[SHADOW_VIEW_MAX];
   [[storage(5, write)]] ShadowRenderView (&render_view_buf)[SHADOW_VIEW_MAX];
   [[storage(6, read)]] const ShadowTileMapClip (&tilemaps_clip_buf)[];
+  [[storage(7, read_write)]] DrawViewWorkResult (&view_work_buf)[];
   [[image(0, write, UINT_32)]] uimage2D tilemaps_img;
 
   [[push_constant]] bool use_multi_viewport;
+  [[push_constant]] bool view_work_enabled;
+  [[push_constant]] int view_work_base;
 
   [[shared]] int rect_min_x;
   [[shared]] int rect_min_y;
@@ -164,6 +167,17 @@ void tilemap_finalize_main([[resource_table]] TilemapFinalize &srt,
           /* For shadow linking. */
           srt.render_view_buf[view_index].shadow_set_membership =
               tilemap_data.shadow_set_membership;
+          if (srt.view_work_enabled && srt.view_work_base >= 0) {
+            /* Keep shadow tile-map identity beside the asynchronously read triangle totals. */
+            DrawViewWorkResult work = srt.view_work_buf[srt.view_work_base + view_index];
+            work.shadow_view_active = 1u;
+            work.shadow_tilemap_data_index = global_id.z;
+            work.shadow_light_resource_id = tilemap_data.light_resource_id;
+            work.shadow_light_tilemap_index = tilemap_data.light_tilemap_index;
+            work.shadow_projection_type = uint(tilemap_data.projection_type);
+            work.shadow_tilemap_lod = lod;
+            srt.view_work_buf[srt.view_work_base + view_index] = work;
+          }
         }
       }
     }

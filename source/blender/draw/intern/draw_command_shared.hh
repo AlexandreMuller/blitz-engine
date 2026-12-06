@@ -117,6 +117,18 @@ struct [[host_shared]] DrawPrototype {
 namespace blender {
 #endif
 
+/* Asynchronous per-view work counts and the identity of the shadow view that produced them. */
+struct [[host_shared]] DrawViewWorkResult {
+  uint triangles_submitted;
+  uint invalid_draw_count;
+  uint shadow_view_active;
+  uint shadow_tilemap_data_index;
+  uint shadow_light_resource_id;
+  uint shadow_light_tilemap_index;
+  uint shadow_projection_type;
+  uint shadow_tilemap_lod;
+};
+
 /* -------------------------------------------------------------------- */
 /** \name Indirect commands structures.
  * \{ */

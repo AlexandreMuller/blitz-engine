@@ -87,7 +87,11 @@ struct [[host_shared]] ShadowTileMapData {
   float2 center_offset;
   /** Shadow set bitmask of the light using this tilemap. */
   uint2 shadow_set_membership;
-  uint2 _pad3;
+  /** Draw-manager light resource ID, used for per-view work attribution. */
+  uint light_resource_id;
+  /** Tile-map ordinal within its light's contiguous tile-map range. */
+  uint light_tilemap_index;
+  uint4 _pad3;
 };
 
 /**
