@@ -97,26 +97,36 @@ Artefatos: `areatest_tmp/perf_gpu/out/phase4c_lod_transition_repeat60/`.
 registradas; a fase permanece parcial até existir A/B pareado que meça ganho/regressão, aceite
 visual final e validação em runtime do problema de FPS alto. Não adotar LOD nem declarar ganho
 com as capturas atuais. A instrumentação objetos→protótipos→grupos→draws está concluída para
-contagem global; a instrumentação por câmera/shadow view passou por smoke runtime, mas ainda aguarda
-o teste GPU draw/readback no gate 4C.4.
+contagem global; a instrumentação por câmera/shadow view passou por smoke runtime e pelo gate CTest
+Release `gpu`/`draw` concluído em 2026-12-03.
 
-**Instrumentação 4C.4 [EM ANDAMENTO; build + smoke runtime validados; CTest bloqueado]:** a métrica é triângulos
+**Instrumentação 4C.4 [EM ANDAMENTO; build e CTest Release validados; smoke dos IDs pendente]:** a métrica é triângulos
 submetidos após o culling de cada view, não primitivas rasterizadas. `DrawGroup` agora carrega a
 topologia resolvida e a quantidade de triângulos por instância. O shader de command generation
 acumula a geometria dos protótipos visíveis para cada bit da view e um ring de cinco SSBOs publica
 os resultados com `read_if_ready()`, sem bloquear o frame. O JSONL `view_work` associa cada amostra
-a `source_frame`, fase (`camera`/`shadow`), invocação, índice lógico e capacidade; o analyzer agora
-resume amostras válidas/inválidas e scopes descartados.
+a `source_frame`, fase (`camera`/`shadow`), invocação, índice lógico e capacidade. Para sombras,
+cada view ativa também carrega índice do tilemap na lista do frame, `light_resource_id`, ordinal
+local do tilemap, tipo de projeção e LOD; `shadow_view_active` separa views reais dos slots de
+capacidade não usados. Esses identificadores são próprios do frame/execução, não UUIDs persistentes.
+O analyzer resume amostras válidas/inválidas, slots ativos/inativos e combinações luz/tilemap/
+projeção/LOD; continua compatível com JSONL anterior que não inclui identidade.
 
 O caminho de câmera é escopado por `ShadingView`; vistas panorâmicas mantêm o índice da face. O
-escopo de sombra cobre a invocação multi-view, com índices locais (não há identidade estável de
-luz/tilemap). Triângulos/listas e adjacency têm contagem definida; pontos/linhas contribuem zero.
-Strips/fans são marcados inválidos porque o comprimento não resolve reinícios de primitiva. Draws
+escopo de sombra cobre a invocação multi-view. A identidade agora combina o índice global do
+tilemap no frame, o resource ID do draw manager, o ordinal local do tilemap, a projeção e o LOD.
+Ela permite correlacionar faces/cascatas/clipmaps dentro do frame, mas não é um UUID persistente
+entre execuções ou reloads da cena. O teste `eevee_shadow_finalize` valida a escrita desses campos
+para cada view ativa, a classificação dos slots inativos e o resultado-base dinâmico do readback.
+Triângulos/listas e adjacency têm contagem definida; pontos/linhas contribuem zero.
+Strips/fans não indexados agora contam `max(n - 2, 0)`; os indexados continuam inválidos, pois
+comprimento e reinícios de primitiva não revelam quantas sequências de triângulos foram emitidas. Draws
 diretos multi-view e indirect draws CPU-opacos também invalidam a atribuição por view em vez de
 copiar uma contagem agregada ou inferir argumentos.
 O build Release de `bf_gpu`, `bf_draw`, `bf_draw_shaders` e `blenderplayer` passou. Em 2026-11-28,
 o smoke standalone repetiu a cena `city_street_bench.blend` da 4C.3, trajeto `translate`, 153
-frames de warmup e 13 medidos, 1280×720. Após corrigir a liberação dos SSBOs no shutdown, o player
+frames de warmup e 13 medidos, 1280×720. Esse JSONL é anterior à adição dos campos de identidade.
+Após corrigir a liberação dos SSBOs no shutdown, o player
 encerrou com código 0 e não reportou `VMA: UNFREED ALLOCATION`; o `totblock: 145` permanece na
 mesma faixa dos logs da 4C.3 (144–145). O JSONL teve 114/114 amostras de câmera e 14.592/14.592
 slots de sombra válidos, zero registros de drops, todos os `source_frame` associados a `cpu_frame`
@@ -127,18 +137,32 @@ para não interpretar capacidade de sombra como quantidade de views ativas. Essa
 é A/B nem evidência de ganho de performance.
 
 O teste ad hoc do analyzer cobriu registros válidos/inválidos, frames correlacionados e drops. Para
-fechar o gate, foi configurado um build separado com `WITH_GTESTS=ON`,
-`WITH_GPU_BACKEND_TESTS=ON` e `WITH_GPU_DRAW_TESTS=ON`; os alvos `gpu_tests` e `blender_test`
-compilaram. O CMake Tools selecionou a configuração `Debug` (apesar do nome do diretório e da
-intenção `Release`), e foi necessário incluir localmente no `PATH` as DLLs de runtime para iniciar
-os executáveis. `atomic` passou; CTest `gpu` e `draw` falharam ao sair com
-`MEM_get_memory_blocks_in_use() == 0`, em `intern/guardedalloc/intern/mallocn.cc:156`. Filtros
-focados em `math_lib`, no teste preexistente `storage_buffer_create_update_read` e nos dois testes
-de readback assíncrono terminaram com o mesmo assert, sem resultado individual do GoogleTest.
-Assim, a falha não foi atribuída especificamente aos novos testes e a execução não fecha o gate.
-A 4C.4 permanece aberta até resolver a falha de teardown do fixture GPU e repetir draw/readback;
-as limitações semânticas de identidade das shadow views e topologias não suportadas também seguem
-registradas. Evidências do runtime: [saída do runtime 4C.4](../areatest_tmp/perf_gpu/out/phase4c4_runtime_20261128b/).
+fechar o gate, o build separado foi configurado com `WITH_GTESTS=ON`,
+`WITH_GPU_BACKEND_TESTS=ON` e `WITH_GPU_DRAW_TESTS=ON`. O alvo `blender_test` compilou em
+`Release`. A descoberta CTest foi corrigida para expandir `GPU_TEST` e `DRAW_TEST` nos nomes de
+suíte por backend; os filtros focados e a execução completa agora atingem os casos reais.
+
+O primeiro CTest localizou a causa do `Memoryblock free: pointer not in memlist` no teardown:
+`scope1`, `scope2` e `scope3` de `node.cc` eram criados por `MEM_new` durante inicialização estática,
+antes de `testing_main.cc` selecionar o allocator guarded, e liberados depois pelo allocator
+incompatível. A criação foi movida para `node_system_init()` e os ponteiros são zerados em
+`node_system_exit()`. Os testes de readback também foram ajustados para permitir progresso dos
+backends assíncronos entre polls e consumir a cópia pendente antes do caminho síncrono.
+
+Em 2026-12-03, os testes focados de readback e o controle preexistente passaram; as suítes completas
+CTest `gpu` (OpenGL/Vulkan) e `draw` também passaram em Release. Em 2026-12-05, após estender o
+formato do readback com identidade de sombra, o teste `eevee_shadow_finalize` verificou os campos
+escritos para cada view ativa e as mesmas suítes completas `gpu`/`draw` passaram novamente, ambas
+com código 0. O CTest ainda emite aviso auxiliar de ausência de `DartConfiguration.tcl`, sem afetar
+o resultado. Também foi corrigido `shader_tool.cc`: o depfile agora inclui headers BSL citados em
+`metadata.dependencies`; o depfile regenerado lista `draw_command_shared.hh` e
+`eevee_shadow_shared.hh`, evitando reutilizar create info gerado antes de alterações nesses headers.
+O build Release de `blenderplayer` passou, mas o ambiente da ferramenta não permitiu iniciar o
+executável para repetir o smoke; o runner `run_bench.py` agora substitui bytes inválidos ao decodificar
+saída de subprocessos no Windows, mas os novos campos ainda não têm validação via JSONL runtime.
+A 4C.4 permanece em andamento, com identidade frame-local e as limitações de topologias não
+suportadas ainda registradas. Evidências do smoke anterior:
+[saída do runtime 4C.4](../areatest_tmp/perf_gpu/out/phase4c4_runtime_20261128b/).
 
 **Diagnóstico adicional — transformações com FPS de cena acima de 60 [CORREÇÃO COMPILADA; runtime pendente]:**
 o caminho `RESTRICT_ANIMATION` comparava o tempo decorrido com `1/FPS` usando `>` e descartava
@@ -336,7 +360,7 @@ mesmo hardware/build da entrega 1; runs em `out/e2_new` (default) e `out/e2_lega
 | `vk_storage_buffer.cc`, `vk_vertex_buffer.cc` | `read_if_ready()` não chama mais `wait_for_timeline()`: consome apenas quando `submission_finished_timeline_get()` cobre a timeline pendente; sem resultado pronto retorna `false` **sem wait, sem flush e sem nova cópia** sobre o staging/mapped buffer em uso; `read_if_ready_timeline_`/`in_use_` só são limpos após consumo válido; invalidation de memória mapeada preservada |
 | `DRW_gpu_wrapper.hh` | novo `StorageCommon::read_if_ready()` no wrapper DRW (usa `GPU_storagebuf_read_if_ready` já existente) |
 | `eevee_shadow.cc` | no game render loop, `ShadowModule::init()` troca o `read()` síncrono por poll atrasado; warnings só com estatística válida (sem warning de dado obsoleto); o `async_flush_to_host()` do render loop é pulado nesse modo (o próprio poll submete a cópia do próximo frame — sem cópia+flush duplicados). `BGE_SHADOW_STATS_LEGACY_READ=1` restaura o comportamento antigo; F12/light bake e viewport DCC inalterados |
-| `storage_buffer_test.cc` | novos testes `storage_buffer_read_if_ready` e `storage_buffer_read_if_ready_once`; ambos compilam no build separado com `WITH_GTESTS=ON`. O CTest `gpu` não fornece resultado individual: o processo termina no assert de teardown do allocator descrito na síntese 4C.4 |
+| `storage_buffer_test.cc` | testes `storage_buffer_read_if_ready` e `storage_buffer_read_if_ready_once` compilam e passam em Release nas variantes GPU suportadas; o teste deixa o backend concluir operações entre polls e drena a cópia agendada antes de chamar `GPU_storagebuf_read` |
 
 ### Verificação do aceite
 
