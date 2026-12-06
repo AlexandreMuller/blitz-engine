@@ -206,6 +206,26 @@ int main(int argc, char **argv)
     external_symbols = scan_external_symbols(file_list, visited_files, buffer.str(), filename);
   }
 
+  SourceProcessor processor(buffer.str(), input_file_name, language, file_list);
+
+  auto [result, metadata, error] = processor.convert(external_symbols);
+
+  output_file << result;
+
+  /* The BSL parser records quoted includes in metadata, but unlike GLSL they are not added
+   * to `visited_files`. Resolve them here so a changed shared header regenerates shader metadata
+   * and the corresponding create-info registration. */
+  for (const std::string &dependency : metadata.dependencies) {
+    for (const std::string &file : file_list) {
+      if (std::filesystem::path(file).filename() == dependency &&
+          std::ranges::find(visited_files, file) == visited_files.end())
+      {
+        visited_files.emplace_back(file);
+        break;
+      }
+    }
+  }
+
   /* Escape path according to the depfile syntax. */
   auto escape_path = [](std::string filepath) {
     size_t pos = 0;
@@ -221,12 +241,6 @@ int main(int argc, char **argv)
     dep_file << escape_path(file) << " ";
   }
   dep_file << "\n";
-
-  SourceProcessor processor(buffer.str(), input_file_name, language, file_list);
-
-  auto [result, metadata, error] = processor.convert(external_symbols);
-
-  output_file << result;
 
   size_t last_slash = filename.find_last_of('/');
   std::string name = (last_slash == std::string::npos) ? filename :

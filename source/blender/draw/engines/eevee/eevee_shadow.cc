@@ -299,7 +299,10 @@ void ShadowPunctual::end_sync(Light &light)
 
   light.local.tilemaps_count = tilemaps_needed;
   light.tilemap_index = tilemap_pool.tilemaps_data.size();
-  for (ShadowTileMap *tilemap : tilemaps_) {
+  for (int tilemap_index : tilemaps_.index_range()) {
+    ShadowTileMap *tilemap = tilemaps_[tilemap_index];
+    tilemap->light_resource_id = light.resource_id;
+    tilemap->light_tilemap_index = tilemap_index;
     /* Add shadow tile-maps grouped by lights to the GPU buffer. */
     tilemap_pool.tilemaps_data.append(*tilemap);
     tilemap->set_updated();
@@ -587,6 +590,11 @@ void ShadowDirectional::end_sync(Light &light, const Camera &camera)
   light.tilemap_index = tilemap_pool.tilemaps_data.size();
   light.clip_near = 0x7F7FFFFF;                    /* floatBitsToOrderedInt(FLT_MAX) */
   light.clip_far = int(0xFF7FFFFFu ^ 0x7FFFFFFFu); /* floatBitsToOrderedInt(-FLT_MAX) */
+
+  for (int tilemap_index : IndexRange(levels_range.size())) {
+    tilemaps_[tilemap_index]->light_resource_id = light.resource_id;
+    tilemaps_[tilemap_index]->light_tilemap_index = tilemap_index;
+  }
 
   if (directional_distribution_type_get(camera) == SHADOW_PROJECTION_CASCADE) {
     cascade_tilemaps_distribution(light, camera);
@@ -1172,6 +1180,13 @@ void ShadowModule::end_sync()
         sub.bind_ssbo("view_infos_buf", &shadow_multi_view_.matrices_ubo_get());
         sub.bind_ssbo("render_view_buf", &render_view_buf_);
         sub.bind_ssbo("tilemaps_clip_buf", &tilemap_pool.tilemaps_clip);
+        gpu::StorageBuf *view_work_buf = DRW_game_view_work_buffer_get();
+        sub.bind_ssbo("view_work_buf",
+                      view_work_buf != nullptr ? view_work_buf :
+                                                 static_cast<gpu::StorageBuf *>(
+                                                     tilemap_pool.tilemaps_data));
+        sub.push_constant("view_work_enabled", DRW_game_gpu_profile_is_enabled());
+        sub.push_constant("view_work_base", DRW_game_view_work_result_base_ptr_get());
         sub.bind_image("tilemaps_img", &tilemap_pool.tilemap_tx);
         sub.push_constant("use_multi_viewport", GPU_multi_viewport_support());
         sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
@@ -1455,6 +1470,8 @@ void ShadowModule::render(View &view, int2 extent)
         GPU_timestamp_scope_end();
         GPU_timestamp_scope_begin("shadow.tilemap_update");
       }
+      DRWGameViewWorkScope view_work_scope(DRWGameViewWorkPhase::Shadow,
+                                           uint32_t(shadow_multi_view_.view_len()));
       inst_.manager->submit(tilemap_update_ps_, view);
       if (gpu_scopes) {
         GPU_timestamp_scope_end();
@@ -1499,11 +1516,7 @@ void ShadowModule::render(View &view, int2 extent)
                                      largest_viewport.w);
       }
 
-      {
-        DRWGameViewWorkScope view_work_scope(DRWGameViewWorkPhase::Shadow,
-                                             uint32_t(shadow_multi_view_.view_len()));
-        inst_.pipelines.shadow.render(shadow_multi_view_);
-      }
+      inst_.pipelines.shadow.render(shadow_multi_view_);
 
       if (use_flush) {
         GPU_flush();

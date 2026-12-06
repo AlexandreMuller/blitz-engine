@@ -113,6 +113,7 @@
 
 #include "draw_cache.hh"
 #include "draw_color_management.hh"
+#include "draw_command_shared.hh"
 #include "draw_common_c.hh"
 #include "draw_context_private.hh"
 #include "draw_handle.hh"
@@ -3555,7 +3556,7 @@ struct DRWViewWorkEntry {
 };
 
 struct DRWViewWorkReadbackSlot {
-  std::unique_ptr<draw::StorageArrayBuffer<uint32_t, DRW_VIEW_WORK_MAX_RECORDS * 2, true>>
+  std::unique_ptr<draw::StorageArrayBuffer<DrawViewWorkResult, DRW_VIEW_WORK_MAX_RECORDS, true>>
       buffer;
   std::vector<DRWViewWorkEntry> entries;
   uint64_t source_frame = 0;
@@ -3567,6 +3568,7 @@ struct DRWViewWorkActiveScope {
   DRWGameViewWorkContext context;
   DRWGameViewWorkPhase phase = DRWGameViewWorkPhase::Camera;
   uint32_t invocation = 0;
+  int result_base_for_push_constant = -1;
 };
 
 std::array<DRWViewWorkReadbackSlot, DRW_VIEW_WORK_BUFFER_COUNT> drw_view_work_slots;
@@ -3582,16 +3584,21 @@ void drw_view_work_consume_slot(DRWViewWorkReadbackSlot &slot,
 {
   for (uint32_t i = 0; i < slot.entries.size(); i++) {
     const DRWViewWorkEntry &entry = slot.entries[i];
-    const uint32_t triangle_count = (*slot.buffer)[i * 2];
-    const uint32_t invalid_count = (*slot.buffer)[i * 2 + 1];
+    const DrawViewWorkResult &gpu_result = (*slot.buffer)[i];
     DRWGameWorkCounters::ViewWorkResult result;
     result.source_frame = slot.source_frame;
     result.invocation = entry.invocation;
     result.view_index = entry.view_index;
     result.view_capacity = entry.view_capacity;
-    result.triangles_submitted = entry.direct_triangles + triangle_count;
-    result.valid = entry.direct_valid && invalid_count == 0;
+    result.triangles_submitted = entry.direct_triangles + gpu_result.triangles_submitted;
+    result.valid = entry.direct_valid && gpu_result.invalid_draw_count == 0;
     result.shadow = entry.phase == DRWGameViewWorkPhase::Shadow;
+    result.shadow_view_active = gpu_result.shadow_view_active != 0;
+    result.shadow_tilemap_data_index = gpu_result.shadow_tilemap_data_index;
+    result.shadow_light_resource_id = gpu_result.shadow_light_resource_id;
+    result.shadow_light_tilemap_index = gpu_result.shadow_light_tilemap_index;
+    result.shadow_projection_type = gpu_result.shadow_projection_type;
+    result.shadow_tilemap_lod = gpu_result.shadow_tilemap_lod;
     work_counters.view_work_results.push_back(result);
   }
   slot.entries.clear();
@@ -3621,8 +3628,9 @@ void drw_view_work_begin_frame(const uint64_t frame)
       slot.source_frame = frame;
       slot.entries.clear();
       if (!slot.buffer) {
-        slot.buffer = std::make_unique<
-            draw::StorageArrayBuffer<uint32_t, DRW_VIEW_WORK_MAX_RECORDS * 2, true>>(
+        slot.buffer = std::make_unique<draw::StorageArrayBuffer<DrawViewWorkResult,
+                                                               DRW_VIEW_WORK_MAX_RECORDS,
+                                                               true>>(
             "BGEViewWork");
       }
       slot.buffer->clear_to_zero();
@@ -3660,7 +3668,7 @@ void drw_view_work_write_results(
     fprintf(out,
             "{\"type\":\"view_work\",\"frame\":%llu,\"source_frame\":%llu,"
             "\"phase\":\"%s\",\"invocation\":%u,\"view_index\":%u,"
-            "\"view_capacity\":%u,\"triangles_submitted\":%llu,\"valid\":%d}\n",
+            "\"view_capacity\":%u,\"triangles_submitted\":%llu,\"valid\":%d",
             (unsigned long long)publication_frame,
             (unsigned long long)result.source_frame,
             result.shadow ? "shadow" : "camera",
@@ -3669,6 +3677,19 @@ void drw_view_work_write_results(
             result.view_capacity,
             (unsigned long long)result.triangles_submitted,
             result.valid ? 1 : 0);
+    if (result.shadow) {
+      fprintf(out,
+              ",\"shadow_view_active\":%d,\"shadow_tilemap_data_index\":%u,"
+              "\"shadow_light_resource_id\":%u,\"shadow_light_tilemap_index\":%u,"
+              "\"shadow_projection_type\":%u,\"shadow_tilemap_lod\":%u",
+              result.shadow_view_active ? 1 : 0,
+              result.shadow_tilemap_data_index,
+              result.shadow_light_resource_id,
+              result.shadow_light_tilemap_index,
+              result.shadow_projection_type,
+              result.shadow_tilemap_lod);
+    }
+    fprintf(out, "}\n");
   }
 }
 
@@ -3710,6 +3731,7 @@ DRWGameViewWorkScope::DRWGameViewWorkScope(const DRWGameViewWorkPhase phase,
   drw_view_work_active_scope.context = {result_base, view_count, true};
   drw_view_work_active_scope.phase = phase;
   drw_view_work_active_scope.invocation = invocation;
+  drw_view_work_active_scope.result_base_for_push_constant = int(result_base);
 }
 
 DRWGameViewWorkScope::~DRWGameViewWorkScope()
@@ -3729,10 +3751,15 @@ DRWGameViewWorkContext DRW_game_view_work_context_get()
 
 gpu::StorageBuf *DRW_game_view_work_buffer_get()
 {
-  if (!drw_view_work_active_scope.context.enabled || drw_view_work_active_slot < 0) {
+  if (drw_view_work_active_slot < 0) {
     return nullptr;
   }
   return *drw_view_work_slots[drw_view_work_active_slot].buffer;
+}
+
+const int *DRW_game_view_work_result_base_ptr_get()
+{
+  return &drw_view_work_active_scope.result_base_for_push_constant;
 }
 
 void DRW_game_view_work_add_direct_triangles(const uint64_t triangles, const bool valid)

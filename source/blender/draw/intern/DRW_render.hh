@@ -640,6 +640,12 @@ struct DRWGameWorkCounters {
     uint64_t triangles_submitted = 0;
     bool valid = false;
     bool shadow = false;
+    bool shadow_view_active = false;
+    uint32_t shadow_tilemap_data_index = 0;
+    uint32_t shadow_light_resource_id = 0;
+    uint32_t shadow_light_tilemap_index = 0;
+    uint32_t shadow_projection_type = 0;
+    uint32_t shadow_tilemap_lod = 0;
   };
   std::vector<ViewWorkResult> view_work_results;
 
@@ -675,6 +681,7 @@ class DRWGameViewWorkScope {
 
 DRWGameViewWorkContext DRW_game_view_work_context_get();
 gpu::StorageBuf *DRW_game_view_work_buffer_get();
+const int *DRW_game_view_work_result_base_ptr_get();
 void DRW_game_view_work_add_direct_triangles(uint64_t triangles, bool valid);
 void DRW_game_view_work_invalidate();
 
