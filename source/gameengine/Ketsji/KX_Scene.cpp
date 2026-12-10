@@ -56,8 +56,10 @@
 #include "DEG_depsgraph_query.hh"
 #include "DNA_camera_types.h"
 #include "DNA_collection_types.h"
+#include "DNA_ID.h"
 #include "DNA_property_types.h"
 #include "DNA_rigidbody_types.h"
+#include "DNA_world_types.h"
 #include "DRW_render.hh"
 #include "ED_object.hh"
 #include "ED_screen.hh"
@@ -101,6 +103,7 @@
 #include "SCA_MouseManager.h"
 #include "SCA_TimeEventManager.h"
 #include "SG_Controller.h"
+#include "sky_nishita.h"
 
 #ifdef WITH_PYTHON
 #  include "EXP_PythonCallBack.h"
@@ -518,6 +521,12 @@ KX_Scene::~KX_Scene()
     Py_CLEAR(m_drawCallbacks[i]);
   }
 #endif
+  if (m_skyMapAsyncEnabled) {
+    SKY_sky_map_async_release();
+  }
+  if (m_skyMapOwnerUid != 0) {
+    SKY_sky_map_owner_invalidate(m_skyMapOwnerUid);
+  }
 }
 
 /*******************EEVEE INTEGRATION******************/
@@ -1069,6 +1078,45 @@ void KX_Scene::RenderAfterCameraSetup(KX_Camera *cam,
   /* This ensures a depsgraph is allocated and activates it */
   blender::Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
 
+  if (m_skyMapAsyncEnabled && scene->world) {
+    const uint32_t world_uid = scene->world->id.session_uid;
+    if (world_uid != m_skyMapOwnerUid) {
+      /* The World changed: drop the consumers of the previous one and restart this scene's clocks. */
+      if (m_skyMapOwnerUid != 0) {
+        SKY_sky_map_owner_invalidate(m_skyMapOwnerUid);
+      }
+      m_skyMapOwnerUid = world_uid;
+      m_lastSkyMapCacheGeneration = SKY_sky_map_owner_generation_get(world_uid);
+      m_skyMapLastDeadlineAgeMs = -1;
+    }
+    const uint64_t sky_map_generation = SKY_sky_map_owner_generation_get(m_skyMapOwnerUid);
+    const bool generation_changed = sky_map_generation != m_lastSkyMapCacheGeneration;
+    if (generation_changed) {
+      m_lastSkyMapCacheGeneration = sky_map_generation;
+    }
+
+    const int pending_age_ms = SKY_sky_map_owner_pending_age_ms(m_skyMapOwnerUid);
+    const bool deadline_reached =
+        pending_age_ms >= SKY_MAP_CACHE_SYNC_DEADLINE_MS &&
+        (m_skyMapLastDeadlineAgeMs < 0 ||
+         pending_age_ms - m_skyMapLastDeadlineAgeMs >= SKY_MAP_CACHE_DEADLINE_RETRY_MS);
+    if (pending_age_ms < 0) {
+      m_skyMapLastDeadlineAgeMs = -1;
+    }
+    else if (deadline_reached) {
+      m_skyMapLastDeadlineAgeMs = pending_age_ms;
+    }
+
+    if (generation_changed || deadline_reached) {
+      const uint world_shader_recalc = ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL;
+      DEG_id_tag_update(&scene->world->id, world_shader_recalc);
+      if (scene->world->nodetree) {
+        DEG_id_tag_update(&scene->world->nodetree->id, world_shader_recalc);
+      }
+      engine->MarkDepsgraphDirty();
+    }
+  }
+
   PrepareGPUViewport(cam);
 
   /* UPBGE Fase 0 (GPU plan §3.1): camera chain trace, stage 1 — the KX SceneGraph
@@ -1162,6 +1210,18 @@ void KX_Scene::RenderAfterCameraSetup(KX_Camera *cam,
           }
         }
       }
+    }
+  }
+
+  /* RNA edits to the active World are not game-object transform updates. Ensure that
+   * tagged shader changes are evaluated before EEVEE syncs the world and its probes. */
+  if (scene->world) {
+    const uint world_recalc = scene->world->id.recalc |
+                              (scene->world->nodetree ? scene->world->nodetree->id.recalc : 0);
+    constexpr uint world_shader_recalc = ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL |
+                                         ID_RECALC_NTREE_OUTPUT;
+    if (world_recalc & world_shader_recalc) {
+      engine->MarkDepsgraphDirty();
     }
   }
 
@@ -1288,6 +1348,10 @@ void KX_Scene::RenderAfterCameraSetup(KX_Camera *cam,
     }
     /* Draw custom viewport render loop into its own blender::GPUViewport */
     DRW_game_render_loop(C, m_currentGPUViewport, depsgraph, &window, is_overlay_pass);
+    if (!m_skyMapAsyncEnabled) {
+      SKY_sky_map_async_acquire();
+      m_skyMapAsyncEnabled = true;
+    }
   }
 
   if (profile_enabled) {
