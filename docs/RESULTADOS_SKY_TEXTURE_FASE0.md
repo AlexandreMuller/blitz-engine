@@ -1,0 +1,695 @@
+# Resultados — Sky Texture para jogos, Fase 0
+
+> **Estado em 2026-12-06: PARCIAL.** O player standalone consome tags pendentes de shading do
+> World/nó Sky Texture sem `view_layer.update()`. O cache exato reduz hitches de rotação/intensidade;
+> o protótipo assíncrono passou smokes curtos, incluindo pausa após um pedido, com idade publicada
+> abaixo de 500 ms. Mudanças contínuas de elevação/densidades ainda têm misses caros. O modo
+> embedded foi validado por timer (§5) e a matriz longa foi executada (§5.1); o estresse sintético
+> `all` **excede** o teto de 500 ms em alguns fallbacks síncronos. Não há validação de memória,
+> outro backend ou captura HDR de referência. **Não é validação de ciclo diurno completo.**
+> A Fase 1 (controlador em Python) está descrita em §7.
+
+Este relatório complementa o [plano da Sky Texture](PLANO_SKY_TEXTURE_JOGOS.md). Os testes foram
+diagnósticos e interrompidos ao descobrir o custo e o problema de propagação; o gate da Fase 0
+continua aberto.
+
+## 1. Ambiente e preservação
+
+- Host: Windows 11 Pro Insider Preview, build 26220; Intel Core i5-12400.
+- GPU registrada pelo profiler do player: NVIDIA GeForce RTX 3060, driver `NVIDIA 621.47`
+  (versão Windows `32.0.16.2147`); timestamps GPU suportados.
+- Binário usado: Blender/UPBGE `5.4.0 Alpha`, revisão
+  `f4af3bbd2f2c24a940454170a1ebb0a0484a1d0e`, build de 2026-12-06, Release, em
+  `K:\Blitz-Engine\build_windows_Release_x64_vc17_Release\bin\Release`.
+- Fixture: [sky_phase0.blend](../areatest_tmp/perf_gpu/out/sky_phase0/sky_phase0.blend),
+  gerada por [sky_phase0_setup.py](../areatest_tmp/perf_gpu/sky_phase0_setup.py). World de
+  espalhamento múltiplo, um segundo nó Sky Texture não conectado, Background, câmera, objetos
+  difuso/metálico, luz Sun, probe esférico, exposição fixa e 1280 × 720.
+- Controlador e dados JSONL: [sky_phase0_tick.py](../areatest_tmp/perf_gpu/sky_phase0_tick.py)
+  e [saídas locais](../areatest_tmp/perf_gpu/out/sky_phase0/). Os auxiliares e binários ficam
+  no diretório local `areatest_tmp`; não foram adicionados à implementação do engine.
+- `HEAD` não foi alterado. O worktree já continha modificações em testes/CMake e outros artefatos
+  locais; foram preservados. Alterações desta etapa:
+  [KX_Scene.cpp](../source/gameengine/Ketsji/KX_Scene.cpp),
+  [eevee_view.cc](../source/blender/draw/engines/eevee/eevee_view.cc) e
+  [node_shader_tex_sky.cc](../source/blender/nodes/shader/nodes/node_shader_tex_sky.cc).
+- O `run_bench.py` existente falhou ao criar o player via Python `subprocess` (`WinError 2`) com
+  o executável no drive `K:`. Para estes smokes, a invocação do player foi feita diretamente pelo
+  PowerShell; o analisador existente foi usado sobre os JSONL resultantes.
+- A captura pelo `gpu.platform` em modo background não conseguiu consultar o backend porque o
+  módulo GPU ainda não estava inicializado. Não declarar backend Vulkan validado a partir desta
+  execução; confirmar no runtime interativo antes de fechar o gate correspondente.
+
+## 2. Fixture e comando reproduzível
+
+Gerar a fixture:
+
+```powershell
+$blender = 'K:\Blitz-Engine\build_windows_Release_x64_vc17_Release\bin\Release\blender.exe'
+$setup = 'K:\Blitz-Engine\blitz-engine\areatest_tmp\perf_gpu\sky_phase0_setup.py'
+& $blender -b --factory-startup --python $setup
+```
+
+Exemplo de execução standalone com rotação solar, sem forçar o depsgraph nem chamar
+`view_layer.update()`:
+
+```powershell
+$player = 'K:\Blitz-Engine\build_windows_Release_x64_vc17_Release\bin\Release\blenderplayer.exe'
+$blend = 'K:\Blitz-Engine\blitz-engine\areatest_tmp\perf_gpu\out\sky_phase0\sky_phase0.blend'
+$out = 'K:\Blitz-Engine\blitz-engine\areatest_tmp\perf_gpu\out\sky_phase0\precompute_timing_cache\sun_rotation_120'
+$env:BGE_SKY_BENCH_MODE = 'sun_rotation'
+$env:BGE_SKY_BENCH_FORCE_DEPSGRAPH = '0'
+$env:BGE_SKY_PRECOMPUTE_PROFILE = '1'
+$env:BGE_BENCH_WARMUP = '120'
+$env:BGE_BENCH_FRAMES = '120'
+$env:BGE_BENCH_OUT = "$out\bench_still_r0.jsonl"
+$env:BGE_GPU_PROFILE = "$out\gpuprof_still_r0.jsonl"
+$env:BGE_RENDER_PROFILE = "$out\prof_still_r0.txt"
+$env:BGE_RENDER_PROFILE_INTERVAL = '60'
+$env:BGE_SKY_BENCH_SHOTS = "$out\skyshot"
+Remove-Item Env:BGE_FORCE_DEPSGRAPH -ErrorAction SilentlyContinue
+& $player -w 1280 720 50 50 --gpu-vsync off $blend
+```
+
+Os smokes por propriedade usam os mesmos parâmetros, com `BGE_BENCH_WARMUP=30`,
+`BGE_BENCH_FRAMES=60` e `BGE_SKY_BENCH_MODE` igual a `sun_elevation`, `air_density`,
+`aerosol_density`, `ozone_density`, `sun_intensity` ou `all`. O modo `static` não escreve valores.
+O controlador altera propriedades somente na fase medida. Análise de GPU:
+
+```powershell
+$python = 'C:\Users\alexa\AppData\Local\Programs\Python\Python313\python.exe'
+$analyzer = 'K:\Blitz-Engine\blitz-engine\areatest_tmp\perf_gpu\analyze_bench.py'
+& $python $analyzer 'K:\Blitz-Engine\blitz-engine\areatest_tmp\perf_gpu\out\sky_phase0\precompute_timing_cache\sun_rotation_120\bench_still_r0.jsonl'
+```
+
+Os tempos `update_cpu_ms` abaixo medem apenas a escrita RNA e o `view_layer.update()` opcional no
+controlador Python. Não são frametime nem custo isolado do pré-cálculo atmosférico.
+
+## 3. Evidência de propagação
+
+No player standalone, o controlador viu `KX_Scene` sem atributo `world`
+(`scene_has_world=false`), mas `bpy.context.scene` apontou para `Scene`, com `SkyWorld`, e
+`bpy.data.worlds`/o nó `Sky Main` foram localizados. A escrita RNA teve sucesso e o valor lido
+de volta coincidiu com o solicitado.
+
+Antes do patch, a escrita RNA não era consumida pelo caminho lazy do game loop. `BGE_FORCE_DEPSGRAPH=1`
+e `view_layer.update()` publicaram a alteração, mas ambos forçavam avaliações mais amplas. O patch
+em `KX_Scene::RenderAfterCameraSetup` agora detecta flags pendentes de shading/sync/output no ID
+World e no node tree do World e marca o depsgraph como dirty antes do gate existente. A avaliação
+normal do depsgraph consome as tags; o caso estático continua lazy.
+
+Build executado:
+
+```powershell
+cmake --build 'K:\Blitz-Engine\build_windows_Release_x64_vc17_Release' --target blenderplayer --config Release -- /m:4
+```
+
+Resultado: **passou**; o player Release final foi gerado em 2026-12-06 às 16:41. Smokes standalone foram
+repetidos sem `BGE_FORCE_DEPSGRAPH` e com `BGE_SKY_BENCH_FORCE_DEPSGRAPH=0`.
+
+| Caminho | Frames medidos | CPU escrita, p50/p95 | GPU total, p50/p95 | Observação |
+|---|---:|---:|---:|---|
+| Antes do patch: estático, sem flush | 120 | 0,011 / 0,015 ms | 2,67 / 3,20 ms | 348 frames GPU correlacionados; 0 views de sombra ativas. |
+| Antes do patch: rotação, sem flush | 120 | 0,057 / 0,071 ms | 2,66 / 3,20 ms | 119 escritas; visualmente igual ao estático, dentro do ruído. |
+| Estático, flush habilitado, sem escrita | 120 | 0,010 / 0,017 ms | 2,66 / 3,20 ms | 348 frames GPU correlacionados; 0 views de sombra ativas. |
+| Rotação, `view_layer.update()` por escrita | 120 | 0,068 / 0,192 ms | 151,75 / 170,02 ms | Apenas 25 frames GPU correlacionados; 181 views de sombra ativas observadas. |
+| Após patch: estático, tags automáticas | 120 | 0,011 / 0,017 ms | 2,64 / 3,15 ms | 350 frames GPU correlacionados; 0 views de sombra ativas. |
+| Após patch: rotação, tags automáticas | 120 | 0,011 / 0,082 ms | 150,62 / 187,49 ms | 25 frames GPU correlacionados; 188 views de sombra ativas observadas. |
+
+O A/B visual pareado após o patch compara screenshots do mesmo frame lógico (180): aproximadamente
+**22,1%** dos pixels diferiram em mais de 2/255, e a sombra solar mudou visivelmente. No teste
+`all`, sem flush manual, 358 escritas foram feitas em 60 frames medidos e o delta entre capturas
+foi de **98,5%** dos pixels acima de 2/255. Isso confirma a propagação automática para rotação,
+elevação, densidades e intensidade combinadas.
+
+Antes do cache, o p95 GPU chegou a 187,49 ms na rotação e 170,58 ms na combinação, com amostras
+correlacionadas pequenas. A tabela registra essa baseline do caminho sem cache; o smoke cacheado
+abaixo reduz drasticamente o hitch quando a key atmosférica permanece igual.
+
+### Cache exato da sky map
+
+O profiling opt-in (`BGE_SKY_PRECOMPUTE_PROFILE=1`) mediu chamadas de
+`SKY_multiple_scattering_precompute_texture` em aproximadamente **71,7 ms p50 / 78,5 ms p95**,
+enquanto a cópia da imagem para o material levou cerca de **0,2 ms p50**. Na trajetória de teste
+que altera somente `sun_rotation`, a key física da sky map não muda, mas antes do cache o mapa era
+recalculado 26 vezes em 60 ticks; o smoke reportou uma única key.
+
+Foi implementado um cache LRU exato de quatro mapas em
+[node_shader_tex_sky.cc](../source/blender/nodes/shader/nodes/node_shader_tex_sky.cc), com key em
+modelo, elevação simplificada, altitude e densidades Air/Aerosols/Ozone. Rotação, tamanho do disco
+e intensidade solar não entram na key porque são parâmetros separados do shader. O limite é
+aproximadamente **8 MiB** de pixels CPU (4 × 512 × 256 × RGBA float); nenhum valor é quantizado e
+nenhuma aproximação visual foi introduzida.
+
+No smoke pareado de `sun_rotation` (30 warm-up + 60 medidos):
+
+| Métrica | Sem cache | Cache exato |
+|---|---:|---:|
+| Pedidos de sky map | 26 | 98, sendo 97 hits e 1 miss |
+| p95 de intervalo entre ticks lógicos | 150,12 ms | 13,57 ms |
+| máximo do intervalo entre ticks | 190,71 ms | 35,18 ms |
+| p95 de `gpu_total_ms` correlacionado | 158,66 ms (14 amostras) | 11,61 ms (58 amostras) |
+
+O maior número de chamadas no lado cacheado reflete mais frames renderizados no mesmo período:
+quase todas foram hits. Sem logging de pré-cálculo, outro smoke cacheado mediu p95 de tick em
+**14,98 ms**, máximo **16,48 ms** e p95 de GPU **10,52 ms**. Screenshots do mesmo frame lógico
+antes/depois do cache diferiram em média **0,408/255**; **0,29%** dos pixels passaram delta
+2/255, compatível com ruído temporal entre execuções, sem diferença visual evidente.
+
+Os smokes de `sun_intensity` e `SINGLE_SCATTERING` também confirmaram hits sem recomputação
+(101/102 pedidos foram hits na rotação do modelo simples) e não registraram erros. Essas
+execuções não incluem A/B visual dedicado.
+
+Para parâmetros que realmente mudam a map, o cache não elimina o miss. Em `air_density`, 13
+valores distintos durante 60 ticks produziram 13 misses e 13 hits; o p95 de tick permaneceu
+**83,24 ms**. No perfil combinado `all`, 13 hits/13 misses deram p95 de tick **79,96 ms** e GPU
+**86,48 ms**. Logo, o cache resolve rotação/intensidade e chamadas duplicadas, mas **não** torna
+viável por si só um ciclo contínuo que recompõe elevação e atmosfera a cada atualização.
+
+Um escopo GPU dedicado `world_probe_capture` mede p95 de **2,2 ms** (13 capturas). A/Bs curtos
+reduzindo resolução do probe a 128/256 ou desligando sombras solares ainda ficaram perto de
+156–160 ms de p95, com amostras pequenas; probe e sombras não explicam sozinhos o hitch. O foco
+seguinte é separar custo de compilação/sync do shader e waits entre contextos antes de escolher
+budget ou interpolação.
+
+### Protótipo assíncrono e limite de staleness
+
+O mapa agora pode ser calculado por worker com key imutável e sem acesso a `bpy`, RNA ou GPU. O
+game loop acompanha gerações prontas e marca o World para republicação. A idade é medida desde o
+primeiro pedido sem mapa correspondente; a idade de criação de um fallback antigo não representa
+quanto tempo ele ficou obsoleto e não é usada como relógio do limite. Aos **250 ms** o caminho tenta
+recalcular sincronamente; se ainda houver trabalho pendente, a solicitação de reavaliação é repetida
+a cada **100 ms**. O teto configurado continua em **500 ms**.
+
+Build Release executado novamente após a integração do prazo e da idade pendente:
+
+```powershell
+cmake --build 'K:\Blitz-Engine\build_windows_Release_x64_vc17_Release' --target blenderplayer --config Release -- /m:4
+```
+
+Resultado: **passou**. No player standalone, sem `BGE_FORCE_DEPSGRAPH` nem
+`BGE_SKY_BENCH_FORCE_DEPSGRAPH`, foram executados dois smokes curtos de 30 frames de warm-up:
+
+| Smoke | Frames medidos | Frames com escrita RNA | Idade stale máxima registrada | Fallback síncrono | Resultado |
+|---|---:|---:|---:|---:|---|
+| `all` — seis parâmetros variando continuamente | 120 | 120 | 383 ms | 4 | `phase_end`, sem erro JSONL |
+| `pause_after_change` — altera Air uma vez e mantém o tempo parado | 180 | 1 | 1 ms | 0 | `phase_end`, sem erro JSONL |
+
+Ambos os processos retornaram código 0. No teste de pausa, o mapa final foi atendido por cache após
+o worker completar, sem nova escrita dos parâmetros e sem fallback síncrono. O valor máximo medido
+ficou abaixo do teto configurado, mas os smokes são curtos e não demonstram uma garantia universal.
+Durante o encerramento o driver também imprimiu `VMA: UNFREED ALLOCATION` de 128 bytes. A
+investigação posterior (§5.2) mostrou que o aviso aparece também sem qualquer alteração do céu.
+
+## 4. Exercício individual dos parâmetros
+
+Cada caso abaixo teve 30 frames de warm-up e 60 medidos, com flush explícito. Uma captura antes/depois
+mostrou os valores de elevação e intensidade solares claramente afetando a imagem; Air, Aerosols e
+Ozone tiveram diferença menor nesse intervalo estreito de 30 ticks. Isso não é uma avaliação
+artística nem determina limites ou curvas para o produto.
+
+| Modo | Escritas | CPU escrita, p50/p95 (ms) | Flush, p50/p95 (ms) | Pixels com delta > 2/255 |
+|---|---:|---:|---:|---:|
+| `sun_elevation` | 60 | 0,076 / 0,205 | 0,050 / 0,126 | 99,38% |
+| `air_density` | 59 | 0,082 / 0,208 | 0,056 / 0,121 | 1,64% |
+| `aerosol_density` | 60 | 0,078 / 0,178 | 0,052 / 0,114 | 0,27% |
+| `ozone_density` | 60 | 0,075 / 0,164 | 0,046 / 0,097 | 0,19% |
+| `sun_intensity` | 60 | 0,084 / 0,167 | 0,057 / 0,102 | 74,85% |
+| `all` | 358 | 0,101 / 0,224 | 0,048 / 0,110 | 98,47% |
+
+Os percentuais são da diferença entre duas capturas da mesma execução, não uma métrica de erro
+contra uma referência. Não houve perfil GPU para todos esses smokes; não inferir seu custo por
+parâmetro com esta tabela.
+
+## 5. Execução embedded e gates pendentes
+
+- As tentativas iniciais chamavam `game_start()` diretamente e não produziam ticks. O runner
+  `areatest_tmp/perf_gpu/sky_embedded_runner.py` registra um `bpy.app.timers` (2 s), que chama
+  `bpy.ops.view3d.game_start()` com `temp_override` (window/area VIEW_3D/region) depois que o host
+  entra no event loop e encerra com `wm.quit_blender()`. **Validado:** a fixture rodou 90 frames
+  (60 com escrita, 0 erros, `phase_end` presente), 2099×1369, tick_interval p50 0,23 ms, p95 25 ms,
+  max 1427 ms (smoke curto); as capturas `shot_f0030.png` e `shot_f0090.png` diferem. O stderr
+  mostra `Error: totblock` no encerramento (relatório de leak do Blender, não fatal).
+- Ainda falta determinar por que cada alteração do World aciona tantas views de sombra/probe e
+  instrumentar separadamente pré-cálculo Nishita, reconstrução de material, captura de probe,
+  extração solar, upload e GPU.
+- Não houve validação em outro backend, captura HDR linear de referência, teste de memória ou teste
+  de worker falho/atrasado.
+
+### 5.1 Matriz longa standalone
+
+`areatest_tmp/perf_gpu/run_sky_matrix.ps1`: 4 modos × 3 repetições × 3600 frames medidos (60 de
+warm-up), com `BGE_SKY_PRECOMPUTE_PROFILE=1`, `BGE_GPU_PROFILE` e
+`BGE_SKY_BENCH_FORCE_DEPSGRAPH=0`; resumo via `analyze_sky_matrix.py`. Todas as 12 execuções
+terminaram com código 0, `phase_end` e 0 erros. `tick_interval` em ms, por 3600 ticks:
+
+| Modo | p50 | p95 | p99 | max | Observações |
+|---|---:|---:|---:|---:|---|
+| `static` | ~8,45 | ~8,8 | ~10 | 20–49 | 0 escritas |
+| `pause_after_change` | ~8,45 | ~8,8 | ~10–11 | 39–62 | 1 escrita, pending máx. 1 ms, sem sync |
+| `sun_rotation` | ~9,4 | 12,3–12,9 | ~15,9 | 26–35 | 3599 escritas: 1 miss, restante hits do cache |
+| `all` (estresse sintético) | ~0,1 | 70–72 | 150–155 | 269–330 | ~1303–1314 misses, ~1155–1168 stale, 145–148 sync; ~40 s de parede |
+
+O modo `all` altera elevação e todas as densidades a cada tick, o que é mais agressivo que um ciclo
+diurno real. Nele, 19 eventos síncronos tiveram idade pendente acima de 500 ms (máximo 881, 807 e
+768 ms por repetição). **O teto de staleness de 500 ms não é cumprido nesse pior caso sintético**;
+isso fica como pendência da Fase 2 (orçamento temporal/LUT), e não deve ser declarado aprovado.
+Memória não foi medida. O p50 de ~0,1 ms em `all` não é comparável aos demais modos (a causa não foi
+investigada; distribuição bimodal com p95 de ~70 ms).
+
+### 5.2 Aviso `VMA: UNFREED ALLOCATION`
+
+Smokes `static`, `sun_rotation` e `all` imprimem o aviso no encerramento (40–43 linhas na matriz,
+buffers pequenos), inclusive em `static`, sem nenhuma escrita no céu. Portanto **não é atribuível
+ao cache/worker Sky**. É compatível com um vazamento de teardown do backend Vulkan preexistente,
+mas não foi comparado com o binário anterior nem com um World sem Sky, então a causa não está
+confirmada. Fica como observação separada.
+
+### 5.3 Fase 2: compartilhamento de trabalho em andamento
+
+Quando o caminho síncrono precisa de uma chave que o worker já está calculando, ele agora
+aguarda essa geração em vez de iniciar um segundo cálculo da mesma chave. A espera libera o
+mutex do cache, e a conclusão ou falha do worker acorda todos os interessados. Um hit no cache
+não espera; chaves diferentes continuam independentes. O primeiro mapa e o modo sem worker
+continuam síncronos. Esta alteração não cancela cálculos de chaves obsoletas nem impede que
+chaves diferentes sejam calculadas simultaneamente.
+
+O perfil `BGE_SKY_PRECOMPUTE_PROFILE` inclui `joined` e `completion_ms`; este último mede a
+idade pendente global ao terminar o cálculo ou a espera, não a idade de apresentação na GPU.
+O aviso do deadline distingue a tentativa síncrona aos 250 ms de ultrapassar efetivamente
+500 ms. A idade é global ao cache, não por nó ou World, e portanto não demonstra um limite
+individual em cenas múltiplas.
+
+Uma repetição diagnóstica, usando a fixture da matriz da seção 5.1 com as mesmas 60 amostras
+de aquecimento e 3600 medidas, resultou em:
+
+| Modo | p50/p95/p99/max tick (ms) | Sync | Eventos de espera `joined=1` |
+|---|---:|---:|---:|
+| `static` | 8,78 / 9,66 / 11,48 / 40,76 | 0 | 0 |
+| `sun_rotation` | 9,63 / 12,63 / 16,84 / 73,63 | 0 | 0 |
+| `pause_after_change` | 8,85 / 9,98 / 10,83 / 329,02 | 0 | 0 |
+| `all` | 0,12 / 70,15 / 164,84 / 275,44 | 141 | 0 |
+
+Todas terminaram com código 0, `phase_end` e zero erros da fixture. Em `all` o máximo
+`pending_ms` foi 1051 ms e houve 67 avisos de limite excedido no log. Nenhuma espera pela
+mesma chave ocorreu nesse percurso, portanto ele **não demonstra redução de custo nem
+aprovação do teto de 500 ms**. O relógio de pendência global e as invalidações sob alterações
+contínuas precisam de investigação adicional; não foi introduzida quantização sem validação
+visual HDR. Estes resultados não são um A/B completo: há uma repetição nesta etapa, sem
+medição de memória nem comparação de imagem de referência.
+
+Validação complementar: `cmake --build <build_GTests> --target nodes_tests --config Release --
+/m:4` compilou os testes; os três testes `sky_texture_single_flight.*` passaram em um executável
+GTest focalizado, ligado ao objeto de teste e à `extern_gtest.lib`. Eles exercitam espera,
+liberação do mutex, múltiplos consumidores e chaves diferentes no helper, mas não simulam uma
+falha real do worker nem comprovam a integração do cache inteiro. Após o build final de
+`blenderplayer`, smokes de 300 frames `all` e `pause_after_change` terminaram com código 0,
+`phase_end` e zero erros da fixture.
+
+### 5.4 Diagnóstico da pendência global
+
+O cache atual possui **uma** fila pendente, **uma** chave em cálculo e **um** relógio global.
+Uma nova chave substitui a pendência anterior, inclusive quando vem de outro nó. Um resultado
+síncrono só limpa o relógio se não houver outra pendência nem cálculo de chave diferente; além
+disso, a computação síncrona é executada sob o mutex do cache e pode atrasar a publicação do
+worker. Portanto o relógio pode continuar contando depois de uma chave específica ter sido
+atendida. Isso explica como a idade global pode crescer com requisições contínuas, mas não
+equivale a medir a idade do mapa apresentado por cada consumidor.
+
+Com `BGE_SKY_PRECOMPUTE_TRACE=1`, o player registra eventos `BGE_SKY_TRACE` com IDs de
+requisição e geração, relógio monotônico e parâmetros da chave. Os eventos separam pedido,
+substituição de fila, início e fim de cálculo do worker, armazenamento, início e fim
+síncronos, seleção de mapa e envio ao construtor GPU. `global_pending` registra por que o
+relógio global foi mantido ou limpo. O `age_ms` é específico do evento: por exemplo, em
+`worker_compute_end` é o tempo de cálculo; em `selected_map` é a idade desde a conclusão do
+mapa; em `gpu_submit` é a duração desde o pedido. O envio ao construtor GPU **não comprova
+apresentação no frame**. `BGE_SKY_TRACE_CONTEXT` fornece nomes de material e nó local apenas
+para diagnóstico (em hexadecimal, para preservar caracteres especiais); não são identidades
+persistentes. A causa original de uma invalidação RNA
+não está disponível nessa instrumentação.
+
+O isolamento por World/nó ainda **não foi implementado**: o shader usa uma árvore GPU
+localizada e nomes ou endereços de suas cópias não são identificadores seguros após
+reconstrução, remoção, undo ou reutilização. Na construção do material,
+`inline_shader_node_tree` gera identificadores/nomes para as cópias e
+`node_copy_with_mapping` cria um novo runtime; o ponteiro do nó recebido pelo callback GPU
+não identifica por si só o nó original nem a instância do grupo. O fallback ainda seleciona um mapa compatível
+global, e outros consumidores podem substituir pedidos uns dos outros. Não considerar essa
+implementação segura para múltiplos Worlds/nós independentes até resolver identidade,
+lifetime, filas e invalidação por consumidor e testá-los conjuntamente.
+
+Um smoke standalone de 300 frames medidos (`all`, 120 warm-up), com trace ativado e sem
+perfil GPU, terminou com código 0 e passou em
+`python tests/python/sky/check_sky_trace.py <log> --expect-worker --expect-stale`.
+Foram observados 58 pedidos enfileirados, 26 substituições, 32 gerações concluídas pelo
+worker, 12 cálculos síncronos concluídos e 116 seleções stale. Houve 16 eventos
+`global_pending` com motivo `other_work`; o intervalo entre fim do cálculo e armazenamento
+do worker chegou a 74,7 ms (7 dos 32 acima de 20 ms). Esse intervalo inclui contenção e
+agendamento, não apenas espera no mutex. O mesmo verificador passou no modo
+`pause_after_change`. São smokes diagnósticos, não testes de falha/encerramento nem prova
+de apresentação ou do limite de 500 ms.
+
+Uma fixture com dois nós de espalhamento múltiplo ligados ao mesmo World altera ambos durante
+180 ticks, efetua um salto de Ozone e pausa até o tick 240. O player retornou 0, o relatório
+registrou `phase_end` e zero erros e o verificador de consistência dos IDs passou. Contudo, a
+verificação de isolamento `--expect-independent` **falhou**: 118 das 236 seleções stale
+registradas vieram de outro contexto diagnóstico de nó. O trace identificou dois contextos,
+224 entradas na fila e 201 substituições. Como os nomes são gerados no inlining, esta é
+evidência diagnóstica desta fixture, não uma identidade estável para uso pelo agendador.
+Os scripts são `tests/python/sky/make_multi_sky_fixture.py`,
+`tests/python/sky/game_sky_multi_tick.py` e `tests/python/sky/check_sky_trace.py`.
+O teste não cobre Worlds distintos, falha do worker ou teardown concorrente.
+Uma repetição após o último build terminou com 92 seleções stale de outro contexto entre 182
+seleções stale; a verificação de isolamento também falhou nessa repetição.
+
+### 5.5 Comparação longa A/B da instrumentação
+
+Foram feitas 3 repetições por modo, com 120 frames de warm-up, 3600 medidos, 1280×720,
+vsync off, perfil GPU e `BGE_SKY_PRECOMPUTE_PROFILE=1`, usando a mesma fixture e configuração.
+A é o binário anterior à instrumentação; B inclui a instrumentação, com
+`BGE_SKY_PRECOMPUTE_TRACE` **desligado**. Após a matriz B foi feita uma alteração adicional
+somente na codificação dos nomes quando o trace está ligado; o build final recebeu smoke de
+dois nós, mas não nova matriz longa. O agendamento não foi corrigido entre A e B. Todas
+as execuções tiveram exit 0, `phase_end` e zero erros da fixture. O log também contém o
+`Error: totblock` de encerramento já descrito na seção 5.
+
+| Modo | A: p95 do tick (ms), faixa | B: p95 do tick (ms), faixa | Sync A / B, faixa |
+|---|---:|---:|---:|
+| `static` | 9,05–9,73 | 9,29–9,75 | 0 / 0 |
+| `sun_rotation` | 12,94–13,37 | 11,91–13,35 | 0 / 0 |
+| `pause_after_change` | 9,71–10,20 | 9,00–9,23 | 0 / 0 |
+| `all` | 79,46–94,37 | 70,64–75,91 | 156–170 / 136–146 |
+
+Em `all`, A teve 1105–1161 registros stale e B 1157–1225; o máximo `pending_ms`
+global foi respectivamente 1012 e 1475 ms. B também teve máximo de tick de 919,82 ms em
+uma repetição. A variação não demonstra ganho nem regressão causal: não foi alterado o
+agendador e o ambiente não foi isolado; o trace detalhado foi desligado nessas medições.
+Não há contagem de conclusões assíncronas na matriz A, nem idade por consumidor ou por
+frame apresentado. O limite de 500 ms continua **não aprovado**.
+
+Para repetir com cada binário e diretórios de saída vazios:
+
+```powershell
+& tests\python\sky\run_sky_matrix.ps1 -Player '<caminho-do-player>' -Blend '<fixture.blend>' -Output '<diretorio-vazio>'
+python areatest_tmp\perf_gpu\analyze_sky_matrix.py '<diretorio-vazio>'
+```
+
+O runner valida saída, quantidade de frames, alvo e erros da fixture; foi exercitado com
+quatro modos, 10 frames e uma repetição por modo. O mesmo `.blend` e backend devem ser usados
+nos dois lados e os binários devem estar nas respectivas árvores de instalação. Ainda faltam
+ensaios de memória, qualidade HDR, falha/atraso do worker, Worlds distintos e apresentação GPU.
+
+### 5.6 Identidade candidata no inlining
+
+O inliner registra no runtime da cópia do nó Sky o UID de sessão do proprietário original
+e da árvore de origem, o identificador do nó original e o hash de 128 bits do contexto de
+instâncias. O trace opt-in expõe esses campos como `owner_uid`, `tree_uid`, `node_id`,
+`context_hi` e `context_lo`. São **dados diagnósticos**, não uma chave de agendamento:
+UID zero significa identidade indisponível, hashes podem colidir e falta definir geração
+ou invalidação para remoção, undo, troca de árvore, reload e encerramento. Os campos ocupam
+espaço no runtime de todos os nós; seu impacto de memória ainda não foi medido.
+
+O player Release foi reconstruído com
+`cmake --build K:\Blitz-Engine\build_windows_Release_x64_vc17_Release --target blenderplayer --config Release -- /m:4`
+(aprovado). Os dez testes do analisador passaram com
+`python -m unittest discover -s tests\python\sky -p 'test_sky_trace.py' -v`.
+
+Na fixture existente de dois nós, com trace ligado, houve 212 pedidos, dois contextos de
+origem sem UID ausente, 25 cálculos assíncronos concluídos, 12 síncronos e 182 seleções
+stale. Destas, 91 provinham de geração iniciada por outro contexto de origem; a verificação
+`--expect-independent` continua **falhando**. A origem da geração não substitui o
+rastreamento de propriedade do fallback: um mapa exato legitimamente compartilhado pode ser
+posteriormente usado pelo consumidor que o adquiriu. O teste atual não cobre esse caso.
+
+Uma fixture adicional, criada por `tests/python/sky/make_group_sky_fixture.py` a partir da
+fixture de dois nós, conectou duas instâncias do mesmo grupo. O player terminou 240 ticks,
+com `phase_end` e zero erros, e o analisador `--expect-group-instances` observou dois hashes
+de contexto distintos para o mesmo World, árvore e nó, cada um duas vezes. Houve quatro
+pedidos e um cálculo síncrono: esse smoke verifica a propagação e a reutilização exata no
+cenário observado, não alterações contínuas do grupo nem estabilidade ao longo de undo ou
+substituição de instâncias. A fixture altera os nós originais agora desconectados; não mede
+atualizações atmosféricas nas instâncias do grupo.
+
+Para reproduzir o smoke de grupo usando uma cópia da fixture de dois nós e caminhos próprios:
+
+```powershell
+& $Blender -b $MultiBlend --python tests\python\sky\make_group_sky_fixture.py -- $GroupBlend
+$env:BGE_SKY_PRECOMPUTE_TRACE = '1'
+$env:BGE_SKY_MULTI_OUT = $GroupResultJson
+& $Player -w 1280 720 50 50 --gpu-vsync off $GroupBlend 2>&1 |
+    ForEach-Object { $_.ToString() } | Set-Content -Encoding utf8 $GroupTrace
+python tests\python\sky\check_sky_trace.py $GroupTrace --expect-group-instances
+```
+
+Não foi repetida a matriz longa A/B nesta etapa: o agendamento e o fallback não foram
+alterados e ainda não há isolamento nem medição de idade por consumidor. A comparação da
+seção 5.5 não comprova desempenho desta revisão. Permanecem pendentes os testes de Worlds
+distintos, worker lento ou falho, remoção, undo, troca de cena e teardown concorrente.
+Nenhum resultado demonstra apresentação GPU ou validação visual HDR; o limite de 500 ms
+continua **não aprovado**.
+
+### 5.7 Verificação de propriedade do fallback e risco em undo
+
+O verificador de trace agora diferencia a **origem da computação** da propriedade do
+fallback: um consumidor pode adquirir um mapa exato calculado por outro e depois usá-lo
+como seu último mapa exato. A opção `--expect-independent` exige que cada seleção stale
+seja a última geração exata observada para a identidade candidata do consumidor; falha
+também quando não há dados de identidade para atribuir uma seleção stale. Os contadores de
+origem permanecem disponíveis como diagnóstico e não são, por si sós, prova de violação.
+
+No trace de dois nós da seção 5.6, a nova verificação falhou: **166 das 182 seleções stale**
+não correspondiam ao último mapa exato observado para o consumidor, contra 91 seleções cuja
+geração havia sido iniciada em outro contexto. A diferença não mede erro visual nem garante
+que esses números sejam reproduzíveis em outra execução. A checagem depende da ordem de
+`selected_map` no log e de um trace completo; colisões ou reutilização da identidade
+candidata, remoção, undo e eventos concorrentes não são resolvidos por ela.
+
+Uma nova execução da mesma fixture no player Release existente terminou com exit 0,
+`phase_end` e zero erros em 240 ticks. O trace registrou 172 pedidos, 24 conclusões do
+worker, 10 cálculos síncronos e 144 seleções stale. Destas, 136 não eram o último mapa
+exato observado do consumidor e 73 tinham origem em outro contexto; portanto
+`--expect-independent` falhou novamente. Com o verificador atualizado, a análise do
+trace de grupo anterior ainda identificou duas instâncias observadas repetidamente.
+O comando `python -m unittest discover -s tests\python\sky -p 'test_sky_*.py'`
+passou com 84 testes, incluindo casos de compartilhamento exato legítimo, identidade
+ausente e seleção stale com erro reportado. Não houve alteração de C++ nem rebuild
+nesta etapa.
+
+A leitura do código revelou um risco concreto para a vida útil da identidade candidata:
+`readfile.cc` preserva UIDs de sessão em undo, enquanto `node_unique_id` em `node.cc`
+gera o identificador a partir de `next_node_identifier_seed`, um campo DNA da árvore.
+Se um estado anterior da árvore for restaurado e a sequência de criação for repetida, o
+mesmo identificador pode voltar a ser gerado para outro nó. Isto é uma possibilidade
+derivada do código, não um teste de integração de undo executado. UID do World mais ID do
+nó e hash do contexto, sem invalidação ou época de vida, não devem ser usados como chave
+persistente até que esse caso e a substituição de instâncias sejam tratados.
+
+Não houve alteração do agendador nesta etapa e não foi executada nova matriz A/B: seguem
+pendentes isolamento real, notificação por World, limite de memória e testes de falha,
+atraso e teardown. A comparação da seção 5.5 não comprova desempenho desta revisão.
+
+### 5.8 Agendador por consumidor, testes e A/B (Fase 2)
+
+**Implementação.** O estado global (fila única, `in_flight`, `failed_key`, relógio e geração)
+foi substituído por `SkyTextureScheduler` (`sky_texture_scheduler.hh`):
+
+- **Identidade**: `SkyConsumerId = (owner_uid, tree_uid, node_id, hash do contexto de grupo)`,
+  vinda do inliner (§5.6). Identidade inválida, async desligado ou ausência de fallback próprio
+  levam ao caminho **síncrono de referência**.
+- **Por consumidor**: uma vaga de fila (preserva `queued_since` ao substituir, evitando fome),
+  relógio de staleness, último mapa exato e fallback. O fallback é **somente o último mapa
+  exato do próprio consumidor**; capacidade 16 consumidores, TTL ocioso de 5 s.
+- **Compartilhado**: apenas mapas exatos (LRU de 4) e uma única computação por chave
+  (`computing_`); o cálculo síncrono agora ocorre **fora do mutex**. Consumidores que esperam a
+  mesma chave têm a fila descartada ao publicar.
+- **Por World**: `intern/sky` guarda geração, relógio pendente (o mais antigo entre os consumidores
+  do owner) e época por `session_uid` do World; `KX_Scene` observa apenas o seu World e chama
+  `SKY_sky_map_owner_invalidate` no destrutor/troca de World (troca de cena e encerramento).
+- **Falha do worker**: é registrada, reportada uma vez e a chave é recalculada de forma síncrona;
+  falha ao criar a thread cai no caminho síncrono. `shutdown()` acorda e descarta filas.
+- Trace: eventos novos `queue_discard`, `consumer_age` e campos `consumer_*`; o verificador
+  ganhou `--report-consumers/--report-json` (idade, stale e gerações por consumidor).
+
+**Testes.** `blender_test --gtest_filter='SkySchedulerTest*'` (12 testes, repetido 20×, todos
+passaram): referência/anônimo, Worlds distintos (fallback e relógio próprios), instâncias de
+grupo, deduplicação de mapas exatos (1 cálculo para 2 consumidores), mudança contínua
+(fila substituída), worker lento + salto após o prazo (síncrono forçado), pausa, falha do worker
+(reportada uma vez + retry), época invalidada, capacidade/TTL e shutdown com worker ocupado.
+Python: 85 testes passam. **Undo e remoção de nó não têm hook**: `-b` não permite
+`ed.undo` e nenhum teste de integração cobre isso; a mitigação é a época por World (teardown),
+TTL, compatibilidade de modelo/dimensão e o prazo de 250 ms. É limitação aberta.
+
+**Integração (trace ligado).** Fixture de dois nós: exit 0, sem erros, `--expect-independent`
+**passou** (antes falhava): 156 pedidos, 124 seleções stale, 0 `stale_not_last_exact`,
+0 desconhecidas, 22 conclusões do worker, 13 síncronas, 40 descartes de fila. Idade por
+consumidor (`ms`): ambos `max stale 242`, `max (pendente/conclusão)` 548 e 432; três
+mensagens de "limite excedido" (513, 542, 548 ms) apareceram nessa execução, portanto o
+limite **não** foi respeitado em todos os casos. Fixture de grupo: duas instâncias com
+contextos distintos, sem stale (não varia atmosfera).
+
+**A/B longa** (matriz de §5.5; 3×3600 frames, 120 warm-up, trace desligado, mesma fixture de um
+World/um nó; A = binário anterior preservado, B = este; execuções sequenciais, ambiente não
+isolado; saídas em `areatest_tmp/perf_gpu/out/sky_phase2_ab/{A_global,B_consumer}`):
+
+| Modo | A p95 / p99 / max (ms) | B p95 / p99 / max (ms) | A sync / stale / pendência máx | B sync / stale / pendência máx |
+|---|---|---|---|---|
+| `all` | 67,2–68,9 / 143,7–146,4 / 238–264 | 65,2–65,3 / 170,0–174,2 / 250–296 | 138–143 / 1169–1209 / 811–894 ms | 95–97 / 1635–1680 / 320–345 ms |
+| `static` | 9,68–9,84 / 10,2–10,3 | 8,82–9,01 / 9,7–10,5 | 0 / 0 | 0 / 0 |
+| `pause_after_change` | 8,92–9,03 / 9,7–10,8 | 8,97–9,05 / 9,7–11,0 | 0 / 2 | 0 / 0 |
+| `sun_rotation` | 11,2–11,6 / 13,1–14,1 | 11,6–13,0 / 15,0–16,2 | 0 / 0 | 0 / 0 |
+
+Todas as execuções: 3600 frames, `phase_end`, 0 erros da fixture. Leitura honesta: a pendência
+máxima por World caiu (≈811–894 → 320–345 ms) e o número de sínteses forçadas caiu, mas o p99
+do tick em `all` **piorou** (≈145 → ≈172 ms) e `sun_rotation` p95/p99 também subiu em B; o
+p95 de `all` melhorou pouco. Com 3 repetições e sem isolamento do ambiente, isso é
+indicativo, não conclusivo. A pendência máxima medida (≤ 345 ms) vem do relógio lógico do
+consumidor; **não é** idade apresentada na GPU, e a fixture tem um só consumidor, então não
+exercita a interferência entre nós. O limite de 500 ms permanece **não aprovado**: faltam
+apresentação GPU, validação visual HDR e a execução de dois nós atingiu 548 ms.
+
+## 6. Próximas ações
+
+1. Medir idade **apresentada** (frame GPU) por consumidor e validar visualmente em HDR; só então
+   avaliar o teto de 500 ms (a execução de dois nós ainda excede com 513–548 ms).
+2. Investigar por que a conclusão/seleção ultrapassa o prazo de 250 ms em dois nós (retry de
+   100 ms do `KX_Scene` e reavaliação do material) e o aumento de p99 em `all`.
+3. Hook de remoção de nó/undo no editor (hoje apenas época por World, TTL e compatibilidade).
+4. Teste de integração com Worlds/cenas distintos no mesmo player e de troca de cena.
+5. Projetar orçamento visual ou LUT interpolada somente se o item 1 mostrar necessidade, com erro
+   visual medido.
+6. Repetir a matriz com memória e outro backend.
+
+## 7. Fase 1 — controlador persistente de data, localização e perfil
+
+Implementado como pacote Python puro, sem addon, C++, DNA ou RNA novos:
+[`scripts/modules/bge_extras/sky/`](../scripts/modules/bge_extras/sky). Importável pelo player e
+pelo Blender sem registrar nada.
+
+| Módulo | Conteúdo |
+|---|---|
+| `solar.py` | Posição solar (NOAA/Meeus, escrita do zero; o GPL-3 do Sun Position não foi copiado), polos exatos via `atan2`, refração, norte, DST, `day_status` (dia/noite polar). |
+| `clock.py` | `SimClock`: data como ordinal inteiro + segundos do dia, pausa, `time_scale`, duração do dia, saltos, estado serializável, saturação em 0001/9999. |
+| `profile.py` | `Curve` PCHIP monótona periódica (hora) ou por elevação (graus); `Channel` FIXED/CURVE com `base × multiplicador × curva`, limitado a [0, 1000]; presets `neutral_v1` e `day_cycle_v1` (artísticos, não calibrados). |
+| `config.py` | `SkyConfig`/`SunObjectConfig`, JSON versionado na ID property `bge_sky` do World (vai no `.blend`), validação com `Issue`, chaves desconhecidas ignoradas. |
+| `controller.py` | `SkyController`: dono único por nó, escrita só de valores alterados, detecção de driver/action (conflito = ERROR), sync opcional do objeto Sun (posição/rotação, nunca a energia), API de jogo `set_time/date/paused/time_scale/day_length`, `jump_*`, `set_location`, `set_channel`, `to_state/restore_state`. Falhas em runtime desativam o controlador e registram Issue em vez de levantar exceção. |
+| `game.py` | `start/update/tick(cont)/stop/get/issues` para controlador Python de módulo; `dt` determinístico `timeScale/logicTicRate`. |
+
+Config ausente ou `automatic=False` não escreve nada no nó. `sky_type` aceito:
+`SINGLE_SCATTERING` e `MULTIPLE_SCATTERING` (Preetham/Hosek ignoram Air/Aerosols/Ozone e são
+rejeitados com mensagem).
+
+### Testes e resultados
+
+Todos executados em 2026-12-06 neste repositório:
+
+| Comando | Resultado |
+|---|---|
+| `python -m unittest discover -s tests/python/sky -p "test_sky_*.py"` | 69 testes OK (relógio, solar, curvas, config, controlador com fakes) |
+| `blender.exe -b --factory-startup --python tests\python\sky\bl_sky_controller.py` | 12 aprovados, 0 falhas, 0 skips: nó real e valores RNA exatos, extremos 0/1000, round-trip de `.blend` e cópia do World, driver e action reais detectados, nó removido, dois Worlds, sync do Sun, comparação com o Sun Position instalado em 16 casos (pior separação angular 0,0045°) |
+| `blender.exe -b --factory-startup --python tests\python\sky\make_game_fixture.py -- <dir>` + `blenderplayer.exe <dir>\sky_game_on.blend` / `sky_game_off.blend` (check em `tests/python/sky/game_sky_check.py`, relatório em `$BGE_SKY_CHECK_OUT`) | standalone: 9/9 checagens com config e 2/2 sem config |
+| mesma fixture via `blender.exe <blend> --python sky_embedded_runner.py` (timer) | embedded: 9/9 e 2/2 |
+
+As checagens de jogo cobrem: início, nó igual ao controlador, mudança contínua, pausa sem escritas,
+`set_time`, objeto Sun sobre a esfera de distância configurada, energia da luz intocada, ausência
+de erros de runtime e World sem config intocado. O pacote precisa estar em
+`<build>/bin/Release/5.4/scripts/modules/bge_extras/sky` (cópia feita pelo install/build; a cópia
+manual foi usada neste teste).
+
+### Pendências da Fase 1
+
+- O painel de authoring agora está em `scripts/startup/bl_ui/properties_world.py`: cria a
+  configuração, aplica os perfis `Neutral`/`Day Cycle`, mostra localização/data/canais e permite
+  ativar ou desativar atualizações. Não há integração de UI com o Sun Position, e o addon continua
+  opcional.
+- O painel ainda não edita interativamente todos os pontos das curvas; a edição detalhada continua
+  disponível pela API Python (`config.save`).
+- Não testados: undo/redo, dados linkados/library override, várias cenas simultâneas no jogo,
+  hot-reload de módulo, memória e overhead medido do controlador por tick.
+- Os presets são artísticos e não foram validados visualmente contra referência.
+- O gate "addon ausente preserva comportamento" é coberto pelo design (nenhuma dependência) e pelo
+  teste sem config, mas o Sun Position só foi usado como referência numérica.
+
+## 8. Erro HDR das aproximações numéricas (Fase 2, passo 1)
+
+**Objetivo.** Quantificar o erro de cada aproximação da tabela do §4.2 do plano contra a
+implementação de referência (passos 64/64, transmitância 256×64, ozônio log-normal, perfil
+molecular `powf`, amostras uniformes, multiescatering por amostra), antes de qualquer
+histerese/quantização.
+
+**Método.** `source/blender/nodes/intern/sky_hdr_error_tests.cc` reimplementa o modelo com uma chave
+por aproximação (ablação) e a configuração de produção. Teste `sky_hdr_error.production_matches_runtime`
+(sempre executado) confirma que a configuração de produção do harness reproduz
+`SKY_multiple_scattering_*` (p99,9 < 0,01 stop no mapa; disco < 0,1%). O relatório
+(`sky_hdr_error.report`) só roda com `BGE_SKY_HDR_REPORT=<json>`; resumo por
+`tests/python/sky/summarize_hdr_error.py <json> [--cells]`.
+
+```powershell
+$env:BGE_SKY_HDR_REPORT='K:\Blitz-Engine\blitz-engine\docs\sky_hdr_error_report.json'
+blender_test.exe --gtest_filter='sky_hdr_error.*'     # ~190 s (CPU, Release)
+python tests\python\sky\summarize_hdr_error.py docs\sky_hdr_error_report.json --cells
+```
+
+Matriz: 108 cenários = elevação solar {60, 30, 10, 3, 0, −3, −6, −12, −18}° × atmosferas {neutra, limpa
+(aerosol 0,25), turva (aerosol 4), ozônio 3×, sem ozônio, ar 2×} × altitude {1 m, 3000 m}; mapa
+512×256 (`GPU_SKY_*`), disco com 0,0095 rad. Fases: dia (≥10°), sol baixo (0–10°), crepúsculo (<0°).
+Regiões por elevação do pixel: zênite (≥30°), meio (10–30°), horizonte (0–10°), abaixo do horizonte,
+auréola (<10° do Sol). Erro em **stops** = |log2((Y_teste+0,001)/(Y_ref+0,001))| sobre a luminância XYZ
+linear (piso 0,001 ignora quase-preto); croma = distância xy CIE onde ambos têm Y ≥ 0,01. Sem
+tonemapping, sem exposição.
+
+**Limiares (propostos e fixados no código antes da primeira medição; sem revisão humana ainda):**
+média ≤ 0,02 stop, p99 ≤ 0,10, p99,9 ≤ 0,25, p99 de croma ≤ 0,005; disco ≤ 0,05 stop e 0,005 de croma.
+Percentis vêm de histograma (resolução ~2,3%).
+
+### Resultado (pior célula de cada métrica, contra a referência 64/64)
+
+| Aproximação isolada | média (stops) | p99 | p99,9 | croma p99 | disco (stops / croma) | Veredito |
+|---|---:|---:|---:|---:|---:|---|
+| Passos 12/8, amostras uniformes | 0,91 | 3,63 | 3,98 | 0,138 | 1,16 / 0,018 | **reprovado** (15/15 células) |
+| Amostras quadráticas, 64/64 | 0,07 | 0,21 | 0,22 | 0,007 | 0 | reprovado (5 células, perto) |
+| Passos 12/8 + quadráticas | 0,10 | 1,12 | 1,12 | 0,038 | 1,16 / 0,018 | reprovado (13 células) |
+| Transmitância LUT 64×16 | 0,22 | 1,38 | 2,69 | 0,195 | **3,86 / 0,107** | **reprovado** (14 células) |
+| Disco da LUT 256×64 | 0 | 0 | 0 | 0 | 0,73 / 0,022 | reprovado só no disco |
+| Multiescatering LUT 32×32 | 0,10 | 0,20 | 0,20 | 0,009 | 0 | reprovado (9 células, crepúsculo) |
+| `max(cos,0)` no termo do solo | 0,0000 | 0,0005 | 0,0014 | 0,0001 | 0 | **aprovado** |
+| Ozônio tent | 0,11 | 0,31 | 0,32 | 0,031 | 0,34 / 0,018 | reprovado (15 células) |
+| Molecular `exp(-h/8)` | 0,14 | 0,62 | 0,79 | 0,051 | 0,50 / 0,017 | reprovado (15 células) |
+| **Produção (todas juntas)** | **0,52** | **2,00** | **3,16** | **0,214** | **4,80 / 0,103** | **reprovado** (15/15 + disco) |
+
+Pior caso da produção: auréola em sol baixo (média 0,52 stop, máx. 2,8) e crepúsculo (p99,9 3,16 stops,
+croma 0,21); disco com sol baixo/crepúsculo até 4,8 stops (a LUT 64×16 subestima a extinção perto do
+horizonte). Em dia aberto, média 0,06–0,08 stop e p99 de 0,1–0,4 stop. Nenhum pixel negativo.
+
+Perfis (independente do renderer): coluna de ozônio do tent = **79,8%** da log-normal (pico da
+log-normal em 22,95 km, não 25 km; diferença máxima = 26% do pico); coluna molecular de `exp(-h/8)` =
+**93,9%** da de `powf`, com diferença relativa de até 170% onde a densidade de referência ainda
+> 1e-3 (alta atmosfera). Ou seja, esses dois itens mudam a profundidade óptica total, não só a forma.
+
+**Controle da referência.** Uma solução convergida (256/512 passos) difere da referência 64/64 em até
+0,32 stop (p99) e 0,39 (p99,9), principalmente na auréola e abaixo do horizonte em dia aberto; disco
+0,07 stop. Logo a referência 64/64 também reprova os limiares em 6 células e o erro "contra
+referência" de itens pequenos (quadrática, MS LUT) é parcialmente erro de quadratura da própria
+referência. O JSON traz ambas as comparações (`variants` e `variants_vs_converged`); as conclusões
+acima valem para as duas, exceto quadrática 64/64, cujo erro contra a convergida é 0,30 (p99) e que
+não pode ser separada do ruído de quadratura.
+
+**Limites desta medição.** Só CPU e só o mapa XYZ linear/disco; sem exposição, tonemapping, reflexos,
+superfícies nem sequência temporal; sem revisão visual humana, e os limiares ainda não foram
+aprovados. Não mede o jitter/TAA (removido) nem a interação com a rotação. A "convergida" é uma
+quadratura mais fina do mesmo modelo, não uma referência física independente (Cycles/path tracer).
+
+### Conclusões e ações propostas (ainda não aplicadas ao código de produção)
+
+1. A configuração de produção atual **não cumpre** os limiares propostos; não declarar equivalência
+   visual (§6.3). Qualquer histerese/quantização (passo 2 do plano) **fica bloqueada** até corrigir
+   o erro de base.
+2. Maiores contribuições: (a) passos 12/8 uniformes seriam inaceitáveis, a distribuição quadrática
+   recupera a maior parte; (b) a **LUT de transmitância 64×16** domina o erro do disco e do
+   crepúsculo; (c) ozônio tent e `exp(-h/8)` alteram a coluna óptica em 20% e 6%.
+3. Ordem sugerida de reversão/ajuste, cada passo remedido com este mesmo harness: ozônio log-normal e
+   `powf` (custo de CPU a medir, só entram no passo de transmitância, que já é pré-calculado por LUT);
+   transmitância do disco por ray marching direto (2 amostras por mapa, custo desprezível) em vez da
+   LUT; LUT de transmitância em parametrização não linear (mais amostras perto do horizonte) ou
+   256×64; só depois reavaliar passos/MS LUT. O `max(cos,0)` já é equivalente e pode ficar.
+4. Rodar o relatório de novo após cada mudança; comparar custo de CPU contra a baseline (§4.1) antes
+   de aceitar.
