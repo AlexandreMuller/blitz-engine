@@ -46,6 +46,7 @@ set(INC
   ../../blender/python/mathutils
   ../../blender/python/intern
   ../../../intern/ghost
+  ../../../intern/sky/include
 )
 
 set(INC_SYS
@@ -181,6 +182,7 @@ set(LIB
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::render
   PRIVATE bf::windowmanager
+  bf_intern_sky
   PRIVATE bf::dependencies::optional::sdl
   ge_converter
   ge_logic_bricks

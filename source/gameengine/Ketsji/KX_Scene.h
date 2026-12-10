@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <list>
 #include <map>
 #include <set>
@@ -129,6 +130,11 @@ class KX_Scene : public KX_PythonProxy, public SCA_IScene {
   bool m_collectionRemap;
   std::vector<BackupObj *> m_backupObList;
   int m_backupOverlayFlag;
+  bool m_skyMapAsyncEnabled = false;
+  int m_skyMapLastDeadlineAgeMs = -1;
+  uint64_t m_lastSkyMapCacheGeneration = 0;
+  /* Session UID of the World whose sky maps this scene observes (0: none). */
+  uint32_t m_skyMapOwnerUid = 0;
   blender::eRegionView3D_Persp m_rv3d_prevpersp;
 
   /* Objects to update at each render pass */

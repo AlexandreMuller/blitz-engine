@@ -262,6 +262,141 @@ class WORLD_PT_viewport_display(WorldButtonsPanel, Panel):
         layout.prop(world, "color")
 
 
+def _sky_config_modules():
+    from bge_extras.sky import config as sky_config
+    from bge_extras.sky import controller as sky_controller
+    from bge_extras.sky import profile as sky_profile
+    return sky_config, sky_controller, sky_profile
+
+
+def _context_world(context):
+    return getattr(context, "world", None) or getattr(getattr(context, "scene", None), "world", None)
+
+
+class WORLD_OT_sky_texture_configure(bpy.types.Operator):
+    bl_idname = "world.sky_texture_configure"
+    bl_label = "Configure Sky Texture"
+    bl_description = "Create or replace the persistent Sky Texture game controller configuration"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preset: bpy.props.EnumProperty(
+        name="Profile",
+        items=(
+            ('NEUTRAL', "Neutral", "Keep atmospheric channels fixed at their authored values"),
+            ('DAY_CYCLE', "Day Cycle", "Apply the built-in day-cycle atmospheric profile"),
+        ),
+        default='NEUTRAL',
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return _context_world(context) is not None
+
+    def execute(self, context):
+        sky_config, sky_controller, sky_profile = _sky_config_modules()
+        world = _context_world(context)
+        node, issues = sky_controller.resolve_node(world)
+        errors = [issue for issue in issues if issue.severity == "ERROR"]
+        if errors:
+            self.report({'ERROR'}, "Cannot find a usable Sky Texture node: %s" % errors[0].message)
+            return {'CANCELLED'}
+
+        config = sky_config.SkyConfig(
+            automatic=True,
+            node_name=node.name,
+            channels=sky_profile.preset_channels(
+                "day_cycle_v1" if self.preset == 'DAY_CYCLE' else "neutral_v1"))
+        try:
+            sky_config.save(world, config)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Sky Texture game controller configured")
+        return {'FINISHED'}
+
+
+class WORLD_OT_sky_texture_toggle(bpy.types.Operator):
+    bl_idname = "world.sky_texture_toggle"
+    bl_label = "Toggle Sky Texture Controller"
+    bl_description = "Enable or disable automatic Sky Texture updates for this World"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _context_world(context) is not None
+
+    def execute(self, context):
+        sky_config, _, _ = _sky_config_modules()
+        world = _context_world(context)
+        config = sky_config.load(world)
+        if config is None:
+            self.report({'ERROR'}, "Configure a Sky Texture controller first")
+            return {'CANCELLED'}
+        config.automatic = not config.automatic
+        try:
+            sky_config.save(world, config)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Sky Texture controller %s" %
+                    ("enabled" if config.automatic else "disabled"))
+        return {'FINISHED'}
+
+
+class WORLD_PT_sky_texture_game(WorldButtonsPanel, Panel):
+    bl_label = "Sky Texture for Games"
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 9
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return _context_world(context) is not None and context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        world = _context_world(context)
+        sky_config, _, _ = _sky_config_modules()
+        config = sky_config.load(world)
+
+        if config is None:
+            layout.label(text="No game controller configured")
+            row = layout.row(align=True)
+            op = row.operator("world.sky_texture_configure", text="Neutral Profile")
+            op.preset = 'NEUTRAL'
+            op = row.operator("world.sky_texture_configure", text="Day Cycle")
+            op.preset = 'DAY_CYCLE'
+            return
+
+        row = layout.row(align=True)
+        row.operator(
+            "world.sky_texture_toggle",
+            text="Disable" if config.automatic else "Enable",
+            icon='CHECKMARK' if config.automatic else 'X')
+        op = row.operator("world.sky_texture_configure", text="Reset Profile")
+        op.preset = 'NEUTRAL'
+
+        layout.label(text="Automatic updates: %s" % ("On" if config.automatic else "Off"))
+        layout.use_property_split = True
+        col = layout.column(align=True)
+        col.label(text="Solar location")
+        col.label(text="Latitude: %.4f deg" % config.latitude)
+        col.label(text="Longitude: %.4f deg" % config.longitude)
+        col.label(text="UTC offset: %+.2f h%s" %
+                  (config.utc_offset, " (DST)" if config.dst else ""))
+        col.label(text="Date and time")
+        col.label(text="%04d-%02d-%02d  %.2f h" %
+                  (config.year, config.month, config.day, config.hour))
+        col.label(text="Atmospheric profile")
+        for name, channel in config.channels.items():
+            label = name.replace("_", " ").title()
+            if channel.mode == "FIXED":
+                col.label(text="%s: %.3f" % (label, channel.base * channel.multiplier))
+            else:
+                col.label(text="%s: curve (x %.3f)" %
+                          (label, channel.base * channel.multiplier))
+
+
 classes = (
     WORLD_PT_context_world,
     EEVEE_WORLD_PT_surface,
@@ -271,9 +406,12 @@ classes = (
     EEVEE_WORLD_PT_lightprobe,
     EEVEE_WORLD_PT_sun,
     EEVEE_WORLD_PT_sun_shadow,
+    WORLD_PT_sky_texture_game,
     WORLD_PT_viewport_display,
     WORLD_PT_animation,
     WORLD_PT_custom_props,
+    WORLD_OT_sky_texture_configure,
+    WORLD_OT_sky_texture_toggle,
 )
 
 if __name__ == "__main__":  # only for live edit.
