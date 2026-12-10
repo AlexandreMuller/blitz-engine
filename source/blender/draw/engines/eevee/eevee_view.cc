@@ -364,6 +364,7 @@ void CaptureView::render_world()
   GPU_debug_group_begin("World.Capture");
 
   if (update_info->do_render) {
+    GPUTimestampScope world_probe_capture_scope("world_probe_capture");
     inst_.sphere_probes.ensure_cubemap_render_target(update_info->cube_target_extent);
 
     auto render_cubemap = [&](RayPipelineType ray_type) {
