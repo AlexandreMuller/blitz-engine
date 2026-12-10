@@ -382,6 +382,12 @@ class bNodeRuntime : NonCopyable, NonMovable {
   /** The original node in the tree (for localized tree). */
   bNode *original = nullptr;
 
+  /** Source identity recorded for inlined GPU shader nodes; UIDs are session-local. */
+  uint32_t shader_source_owner_uid = 0;
+  uint32_t shader_source_tree_uid = 0;
+  int32_t shader_source_node_id = 0;
+  uint64_t shader_source_context_hash[2] = {0, 0};
+
   /** Calculated bounding box of node in the view space of the node editor (including UI scale). */
   rctf draw_bounds{};
 
