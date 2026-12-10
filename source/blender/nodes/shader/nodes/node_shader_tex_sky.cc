@@ -8,10 +8,29 @@
 
 #include "node_shader_util.hh"
 #include "node_util.hh"
+#include "sky_texture_scheduler.hh"
 #include "sky_hosek.h"
 #include "sky_nishita.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
 #include "BKE_texture.h"
+#include "BKE_node_runtime.hh"
 
 #include "RNA_access.hh"
 
@@ -23,6 +42,148 @@
 namespace blender {
 
 namespace nodes::node_shader_tex_sky_cc {
+
+static void sky_texture_trace(const char *event,
+                              uint64_t request_id,
+                              const SkyTextureCacheKey &key,
+                              const char *reason,
+                              double age_ms,
+                              uint64_t generation_id = 0,
+                              const SkyConsumerId *consumer = nullptr)
+{
+  if (!std::getenv("BGE_SKY_PRECOMPUTE_TRACE")) {
+    return;
+  }
+  const double timestamp_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+  std::fprintf(stderr,
+               "BGE_SKY_TRACE event=%s request=%llu generation=%llu t_ms=%.3f age_ms=%.3f "
+               "reason=%s model=%d width=%d height=%d elevation=%.9g altitude=%.9g "
+               "air=%.9g aerosols=%.9g ozone=%.9g consumer_owner=%u consumer_tree=%u "
+               "consumer_node=%d consumer_ctx=%llx%016llx\n",
+               event,
+               static_cast<unsigned long long>(request_id),
+               static_cast<unsigned long long>(generation_id),
+               timestamp_ms,
+               age_ms,
+               reason,
+               key.model,
+               key.width,
+               key.height,
+               key.parameters[0],
+               key.parameters[1],
+               key.parameters[2],
+               key.parameters[3],
+               key.parameters[4],
+               consumer ? consumer->owner : 0u,
+               consumer ? consumer->tree : 0u,
+               consumer ? consumer->node : 0,
+               static_cast<unsigned long long>(consumer ? consumer->context[0] : 0),
+               static_cast<unsigned long long>(consumer ? consumer->context[1] : 0));
+}
+
+static std::string sky_texture_trace_hex(const char *text)
+{
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string encoded;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(text); *p; ++p) {
+    encoded.push_back(digits[*p >> 4]);
+    encoded.push_back(digits[*p & 15]);
+  }
+  return encoded;
+}
+
+static std::shared_ptr<std::vector<float>> sky_texture_map_compute(
+    const SkyTextureCacheKey &key)
+{
+  auto pixels = std::make_shared<std::vector<float>>(size_t(4) * key.width * key.height);
+  if (key.model == SHD_SKY_SINGLE_SCATTERING) {
+    SKY_single_scattering_precompute_texture(pixels->data(),
+                                             4,
+                                             key.width,
+                                             key.height,
+                                             key.parameters[0],
+                                             key.parameters[1],
+                                             key.parameters[2],
+                                             key.parameters[3],
+                                             key.parameters[4]);
+  }
+  else {
+    SKY_multiple_scattering_precompute_texture(pixels->data(),
+                                               4,
+                                               key.width,
+                                               key.height,
+                                               key.parameters[0],
+                                               key.parameters[1],
+                                               key.parameters[2],
+                                               key.parameters[3],
+                                               key.parameters[4]);
+  }
+  return pixels;
+}
+
+static SkyTextureScheduler &sky_texture_scheduler()
+{
+  static SkyTextureScheduler scheduler(
+      sky_texture_map_compute,
+      SkyTextureSchedulerHooks{
+          [](uint32_t owner) { SKY_sky_map_owner_generation_advance(owner); },
+          [](uint32_t owner, std::optional<std::chrono::steady_clock::time_point> since) {
+            SKY_sky_map_owner_pending_set(
+                owner,
+                since ? std::max<int64_t>(
+                            1,
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                since->time_since_epoch())
+                                .count()) :
+                        0);
+          },
+          [](uint32_t owner) { return SKY_sky_map_owner_epoch_get(owner); },
+          sky_texture_trace},
+      SkyTextureScheduler::Config{});
+  return scheduler;
+}
+
+static SkyTextureCacheResult sky_texture_cache_acquire(const SkyConsumerId &consumer,
+                                                       const SkyTextureCacheKey &key)
+{
+  const auto started_at = std::chrono::steady_clock::now();
+  SkyTextureCacheResult result = sky_texture_scheduler().acquire(
+      consumer, key, SKY_sky_map_async_enabled());
+  const char *reason = result.report_error ? "error" :
+                       result.joined_worker ? "joined_worker" :
+                       result.stale         ? "stale_fallback" :
+                       result.cache_hit     ? "exact_hit" :
+                       result.forced_sync   ? "deadline_sync" :
+                                              "synchronous";
+  sky_texture_trace(
+      "acquire_result",
+      result.request_id,
+      key,
+      reason,
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started_at)
+          .count(),
+      0,
+      &consumer);
+  sky_texture_trace("consumer_age",
+                    result.request_id,
+                    key,
+                    result.stale ? "stale" : "current",
+                    std::max(result.pending_age_ms, result.completion_age_ms),
+                    result.map_generation_id,
+                    &consumer);
+  if (result.actual_key) {
+    sky_texture_trace("selected_map",
+                      result.request_id,
+                      *result.actual_key,
+                      result.stale ? "stale_fallback" : "exact_map",
+                      result.map_age_ms,
+                      result.map_generation_id,
+                      &consumer);
+  }
+  return result;
+}
 
 static void node_declare(NodeDeclarationBuilder &b)
 {
@@ -261,8 +422,7 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
   }
 
   /* Nishita */
-  Array<float> pixels(4 * GPU_SKY_WIDTH * GPU_SKY_HEIGHT);
-
+  const bool profile_sky_precompute = std::getenv("BGE_SKY_PRECOMPUTE_PROFILE") != nullptr;
   float sun_rotation = tex->sun_rotation;
   float sun_elevation = tex->sun_elevation;
   /* Clamped for numerical precision, as Cycles' get_sun_size() does. The disc's radiance is
@@ -271,43 +431,95 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
   float pixel_bottom[3];
   float pixel_top[3];
   sky_simplify_elevation_rotation(sun_elevation, sun_rotation);
+  /* Rotation, Sun-disc settings, and intensity are shader parameters, not sky-map inputs. */
+  const SkyTextureCacheKey cache_key = {
+      int(tex->sky_model),
+      GPU_SKY_WIDTH,
+      GPU_SKY_HEIGHT,
+      {sun_elevation, tex->altitude, tex->air_density, tex->aerosol_density, tex->ozone_density}};
+  const auto map_precompute_start = std::chrono::steady_clock::now();
+  SkyConsumerId consumer_id;
+  consumer_id.owner = node->runtime->shader_source_owner_uid;
+  consumer_id.tree = node->runtime->shader_source_tree_uid;
+  consumer_id.node = node->runtime->shader_source_node_id;
+  consumer_id.context[0] = node->runtime->shader_source_context_hash[0];
+  consumer_id.context[1] = node->runtime->shader_source_context_hash[1];
+  SkyTextureCacheResult map_result = sky_texture_cache_acquire(consumer_id, cache_key);
+  const auto map_precompute_end = std::chrono::steady_clock::now();
+  if (std::getenv("BGE_SKY_PRECOMPUTE_TRACE")) {
+    const std::string material_name = sky_texture_trace_hex(GPU_material_get_name(mat));
+    const std::string node_name = sky_texture_trace_hex(node->name);
+    std::fprintf(stderr,
+                 "BGE_SKY_TRACE_CONTEXT request=%llu material_hex=%s local_node_hex=%s "
+                 "owner_uid=%u tree_uid=%u node_id=%d context_hi=%llu context_lo=%llu\n",
+                 static_cast<unsigned long long>(map_result.request_id),
+                 material_name.c_str(),
+                 node_name.c_str(),
+                 node->runtime->shader_source_owner_uid,
+                 node->runtime->shader_source_tree_uid,
+                 node->runtime->shader_source_node_id,
+                 static_cast<unsigned long long>(node->runtime->shader_source_context_hash[0]),
+                 static_cast<unsigned long long>(node->runtime->shader_source_context_hash[1]));
+  }
+  if (map_result.report_error) {
+    std::fprintf(stderr,
+                 "Sky Texture precompute failed: %s\n",
+                 map_result.error.c_str());
+  }
+  if (map_result.forced_sync) {
+    std::fprintf(stderr,
+                 "Sky Texture map reached the synchronous fallback deadline "
+                 "(pending %d ms).\n",
+                 map_result.pending_age_ms);
+  }
+  const int observed_age_ms = std::max(map_result.pending_age_ms,
+                                       map_result.completion_age_ms);
+  if ((map_result.stale || map_result.forced_sync || map_result.joined_worker) &&
+      observed_age_ms > SKY_MAP_CACHE_MAX_STALENESS_MS)
+  {
+    std::fprintf(stderr,
+                 "Sky Texture map staleness limit exceeded: pending %d ms "
+                 "(limit %d ms).\n",
+                 observed_age_ms,
+                 SKY_MAP_CACHE_MAX_STALENESS_MS);
+  }
+  if (!map_result.pixels) {
+    return 0;
+  }
+
+  const auto sun_precompute_start = map_precompute_end;
+  /* The disc reads the atmosphere (LUT snapshot) of the map generation that is actually
+   * presented, which may be a stale fallback. Elevation, size and intensity stay current. */
+  float disc_altitude = tex->altitude;
+  float disc_air = tex->air_density;
+  float disc_aerosol = tex->aerosol_density;
+  float disc_ozone = tex->ozone_density;
+  if (map_result.actual_key && map_result.actual_key->model == int(tex->sky_model)) {
+    disc_altitude = map_result.actual_key->parameters[1];
+    disc_air = map_result.actual_key->parameters[2];
+    disc_aerosol = map_result.actual_key->parameters[3];
+    disc_ozone = map_result.actual_key->parameters[4];
+  }
   if (tex->sky_model == SHD_SKY_SINGLE_SCATTERING) {
-    SKY_single_scattering_precompute_texture(pixels.data(),
-                                             4,
-                                             GPU_SKY_WIDTH,
-                                             GPU_SKY_HEIGHT,
-                                             sun_elevation,
-                                             tex->altitude,
-                                             tex->air_density,
-                                             tex->aerosol_density,
-                                             tex->ozone_density);
     SKY_single_scattering_precompute_sun(sun_elevation,
                                          sun_size,
-                                         tex->altitude,
-                                         tex->air_density,
-                                         tex->aerosol_density,
+                                         disc_altitude,
+                                         disc_air,
+                                         disc_aerosol,
                                          pixel_bottom,
                                          pixel_top);
   }
   else {
-    SKY_multiple_scattering_precompute_texture(pixels.data(),
-                                               4,
-                                               GPU_SKY_WIDTH,
-                                               GPU_SKY_HEIGHT,
-                                               sun_elevation,
-                                               tex->altitude,
-                                               tex->air_density,
-                                               tex->aerosol_density,
-                                               tex->ozone_density);
     SKY_multiple_scattering_precompute_sun(sun_elevation,
                                            sun_size,
-                                           tex->altitude,
-                                           tex->air_density,
-                                           tex->aerosol_density,
-                                           tex->ozone_density,
+                                           disc_altitude,
+                                           disc_air,
+                                           disc_aerosol,
+                                           disc_ozone,
                                            pixel_bottom,
                                            pixel_top);
   }
+  const auto sun_precompute_end = std::chrono::steady_clock::now();
 
   XYZ_to_RGB xyz_to_rgb;
   get_XYZ_to_RGB_for_gpu(&xyz_to_rgb);
@@ -316,6 +528,7 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
   GPUSamplerState sampler = {GPU_SAMPLER_FILTERING_LINEAR,
                              GPU_SAMPLER_EXTEND_MODE_REPEAT,
                              GPU_SAMPLER_EXTEND_MODE_EXTEND};
+  const auto upload_start = sun_precompute_end;
   float layer;
   float sky_type = (tex->sky_model == SHD_SKY_SINGLE_SCATTERING) ? 0.0f : 1.0f;
   /* A negative angular diameter tells the shader the disc is off.
@@ -326,7 +539,43 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
                                tex->sun_intensity,
                                -SKY_earth_intersection_angle(tex->altitude)};
   GPUNodeLink *sky_texture = GPU_image_sky(
-      mat, GPU_SKY_WIDTH, GPU_SKY_HEIGHT, pixels.data(), &layer, sampler);
+      mat, GPU_SKY_WIDTH, GPU_SKY_HEIGHT, map_result.pixels->data(), &layer, sampler);
+  if (map_result.actual_key) {
+    sky_texture_trace("gpu_submit",
+                      map_result.request_id,
+                      *map_result.actual_key,
+                      !sky_texture ? "builder_failed" :
+                      map_result.stale ? "stale_fallback" :
+                                         "exact_map",
+                      std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - map_result.requested_at)
+                          .count(),
+                      map_result.map_generation_id);
+  }
+  if (profile_sky_precompute) {
+    const auto upload_end = std::chrono::steady_clock::now();
+    const double map_ms =
+        std::chrono::duration<double, std::milli>(map_precompute_end - map_precompute_start)
+            .count();
+    const double sun_ms =
+        std::chrono::duration<double, std::milli>(sun_precompute_end - sun_precompute_start)
+            .count();
+    const double upload_ms =
+        std::chrono::duration<double, std::milli>(upload_end - upload_start).count();
+    std::fprintf(stderr,
+                 "BGE_SKY_PRECOMPUTE hit=%d stale=%d age_ms=%.1f sync=%d "
+                 "pending_ms=%d map=%.3f sun=%.3f upload=%.3f joined=%d completion_ms=%d\n",
+                 map_result.cache_hit ? 1 : 0,
+                 map_result.stale ? 1 : 0,
+                 map_result.stale_age_ms,
+                 map_result.forced_sync ? 1 : 0,
+                 map_result.pending_age_ms,
+                 map_ms,
+                 sun_ms,
+                 upload_ms,
+                 map_result.joined_worker ? 1 : 0,
+                 map_result.completion_age_ms);
+  }
   return GPU_stack_link(mat,
                         node,
                         "node_tex_sky_nishita",

@@ -11,6 +11,7 @@
 
 #include "BKE_compute_context_cache.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_node_tree_zones.hh"
 #include "BKE_type_conversions.hh"
 
@@ -19,6 +20,8 @@
 #include "BLI_stack.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "NOD_menu_value.hh"
 #include "NOD_multi_function.hh"
@@ -2130,6 +2133,27 @@ class ShaderNodesInliner {
                                                    std::nullopt,
         identifier,
         socket_map);
+
+    if (node.is_type("ShaderNodeTexSky"_ustr)) {
+      const auto original_uid = [](const ID *id) -> uint32_t {
+        if (id == nullptr) {
+          return 0;
+        }
+        const ID *original = DEG_is_original(id) ? id : DEG_get_original_id(id);
+        return original ? original->session_uid : 0;
+      };
+      const bNodeTree &source_tree = node.owner_tree();
+      const ID *owner = src_tree_.owner_id ? src_tree_.owner_id : &src_tree_.id;
+      copied_node.runtime->shader_source_owner_uid = original_uid(owner);
+      copied_node.runtime->shader_source_tree_uid = original_uid(
+          source_tree.owner_id ? source_tree.owner_id : &source_tree.id);
+      copied_node.runtime->shader_source_node_id = node.identifier;
+      if (in_context) {
+        const ComputeContextHash &hash = in_context->hash();
+        copied_node.runtime->shader_source_context_hash[0] = hash.v1;
+        copied_node.runtime->shader_source_context_hash[1] = hash.v2;
+      }
+    }
 
     /* Clear the parent frame pointer, because it does not exist in the destination tree. */
     copied_node.parent = nullptr;
