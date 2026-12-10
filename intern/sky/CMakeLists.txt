@@ -13,6 +13,7 @@ set(INC_SYS
 set(SRC
   source/sky_single_scattering.cpp
   source/sky_multiple_scattering.cpp
+  source/sky_map_cache_state.cpp
   source/sky_hosek.cpp
   source/sky_hosek_data.h
 
