@@ -61,6 +61,7 @@ RAS_MeshObject::~RAS_MeshObject()
     delete meshmat;
   }
   m_materials.clear();
+  m_materialsByIndex.clear();
 }
 
 int RAS_MeshObject::NumMaterials()
@@ -89,10 +90,9 @@ RAS_MeshMaterial *RAS_MeshObject::GetMeshMaterial(unsigned int matid) const
 
 RAS_MeshMaterial *RAS_MeshObject::GetMeshMaterialBlenderIndex(unsigned int index)
 {
-  for (RAS_MeshMaterial *meshmat : m_materials) {
-    if (meshmat->GetIndex() == index) {
-      return meshmat;
-    }
+  const auto found = m_materialsByIndex.find(index);
+  if (found != m_materialsByIndex.end()) {
+    return found->second;
   }
 
   return nullptr;
@@ -123,6 +123,7 @@ RAS_MeshMaterial *RAS_MeshObject::AddMaterial(RAS_MaterialBucket *bucket,
   if (!meshmat) {
     meshmat = new RAS_MeshMaterial(this, bucket, index, format);
     m_materials.push_back(meshmat);
+    m_materialsByIndex[index] = meshmat;
   }
 
   return meshmat;

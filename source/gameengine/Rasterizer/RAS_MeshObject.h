@@ -38,6 +38,7 @@
 
 #include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "BLI_color_types.hh"
@@ -95,6 +96,9 @@ class RAS_MeshObject {
 
  protected:
   RAS_MeshMaterialList m_materials;
+  /// Non-owning lookup from Blender material slot index to mesh material, to keep
+  /// AddMaterial/GetMeshMaterialBlenderIndex from scanning the list (O(N²) on import).
+  std::unordered_map<unsigned int, RAS_MeshMaterial *> m_materialsByIndex;
   blender::Mesh *m_mesh;
 
   int m_conversionTotverts;
