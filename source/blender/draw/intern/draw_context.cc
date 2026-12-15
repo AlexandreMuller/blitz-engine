@@ -4132,6 +4132,17 @@ void DRW_game_gpu_profile_end_frame()
           (unsigned long long)counters[GPU_PERF_COUNTER_NODES_SUBMITTED],
           (unsigned long long)counters[GPU_PERF_COUNTER_DRAW_PROTOTYPES],
           (unsigned long long)counters[GPU_PERF_COUNTER_DRAW_GROUPS]);
+  {
+    uint64_t pass_groups[GPU_PERF_PASS_MAX];
+    const char *pass_names[GPU_PERF_PASS_MAX];
+    const int pass_count = GPU_perf_pass_read(pass_groups, pass_names);
+    fprintf(out, ",\"pass_groups\":{");
+    for (int i = 0; i < pass_count; i++) {
+      fprintf(out, "%s\"%s\":%llu", i ? "," : "", pass_names[i], (unsigned long long)pass_groups[i]);
+    }
+    fprintf(out, "}");
+    fprintf(out, ",\"pass_unattributed\":%llu", (unsigned long long)GPU_perf_pass_unattributed_read());
+  }
   fprintf(out,
           ",\"scene_counts\":{\"kx_objects\":%lld,\"objects_iter\":%lld,"
           "\"objects_populated\":%lld,\"camera_passes\":%d,\"samples_per_frame\":%d}",

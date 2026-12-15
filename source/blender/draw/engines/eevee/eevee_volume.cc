@@ -10,6 +10,7 @@
  * https://www.ea.com/frostbite/news/physically-based-unified-volumetric-rendering-in-frostbite
  */
 
+#include "GPU_timestamp.hh"
 #include "GPU_capabilities.hh"
 
 #include "GPU_debug.hh"
@@ -480,8 +481,11 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
   scatter_tx_.swap();
   extinction_tx_.swap();
 
-  inst_.manager->submit(scatter_ps_, main_view);
-  inst_.manager->submit(integration_ps_, main_view);
+  {
+    GPUPerfPassLabel _perf_pass("volume");
+    inst_.manager->submit(scatter_ps_, main_view);
+    inst_.manager->submit(integration_ps_, main_view);
+  }
 
   /* Copy history data. */
   history_viewmat_ = main_view.viewmat();
@@ -504,6 +508,7 @@ void VolumeModule::draw_resolve(View &view)
   resolve_fb_.ensure(GPU_ATTACHMENT_NONE,
                      GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.combined_tx));
   resolve_fb_.bind();
+  GPUPerfPassLabel _perf_pass("volume.resolve");
   inst_.manager->submit(resolve_ps_, view);
 }
 

@@ -222,4 +222,37 @@ void GPU_perf_counter_drain(uint64_t r_values[GPU_PERF_COUNTER_NUM]);
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Per-pass draw group attribution
+ * \{ */
+
+/** Maximum number of distinct pass labels tracked per frame. */
+#define GPU_PERF_PASS_MAX 24
+
+/**
+ * Attribute DrawGroup counts submitted inside the scope to a named pass slot in the
+ * cpu_frame telemetry ("pass_groups"). Reentrant; nested scopes restore the outer label.
+ * The name must be a string literal or storage that outlives the frame (the pointer is
+ * stored, not copied). No cost when GPU perf is disabled (BGE_GPU_PROFILE off).
+ */
+class GPUPerfPassLabel {
+ public:
+  explicit GPUPerfPassLabel(const char *name);
+  ~GPUPerfPassLabel();
+  GPUPerfPassLabel(const GPUPerfPassLabel &) = delete;
+  GPUPerfPassLabel &operator=(const GPUPerfPassLabel &) = delete;
+};
+
+/** Add generated draw groups to the current pass scope. No-op when no scope is active. */
+void GPU_perf_pass_groups_add(uint64_t groups);
+/**
+ * Read and reset the per-pass group counters. Fills r_groups and r_names (borrowed pointers)
+ * for the slots used since the last drain. Returns the number of active slots.
+ */
+int GPU_perf_pass_read(uint64_t r_groups[GPU_PERF_PASS_MAX], const char *r_names[GPU_PERF_PASS_MAX]);
+/** Read and reset the draw groups submitted outside any pass label scope. */
+uint64_t GPU_perf_pass_unattributed_read();
+
+/** \} */
+
 }  // namespace blender
