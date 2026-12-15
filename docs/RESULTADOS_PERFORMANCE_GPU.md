@@ -527,3 +527,77 @@ no modo de jogo, convergência de TAA não reduz o trabalho por frame.
 **Adotar.** O gate do plano ("matrizes e imagens mudam de verdade; runs reproduzíveis") está
 cumprido para o player standalone. Próximo passo recomendado: entrega 2 do plano (correção
 dos readbacks Vulkan e estatísticas de sombra assíncronas, §4).
+
+## Checkpoint City Sample — Otimizações de engine de baixo risco [PARCIAL] (2026-12-13)
+
+**Escopo:** `PLANO_PERFORMANCE_CITY_SAMPLE.md`. Cena-alvo `K:\Blitz-Engine\samples\City Sample.blend`
+(2.218.731 triângulos, ~14,6k slots de material, ~5k imagens). O gargalo confirmado é
+material/draw group, não triângulo.
+
+**Mudanças implementadas:**
+1. `BL_ConvertMesh` só cria `KX_BlenderMaterial`/`RAS_MaterialBucket`/`RAS_MeshMaterial` para
+   slots de material referenciados por alguma face. Na cena original isso reduz de ~14,6k slots
+   para **2.887** materiais realmente usados.
+2. Corrigido o cache global de vértices do conversor: ele era compartilhado entre materiais e
+   atribuía cada vértice só ao primeiro display array, deixando outros materiais vazios e com
+   índices cruzados. Agora a resolução é por display array (`AddVertex`).
+3. `FindBucket` (`RAS_BucketManager`) e `GetMeshMaterialBlenderIndex` (`RAS_MeshObject`) passaram
+   de busca linear para `std::unordered_map`, removendo o O(N²) de startup.
+4. Teste de regressão `vector_set.IndexTryMissingStringRefNull` para o lookup de UV ativa
+   ausente (bug de loop infinito em `VectorSet::index_of`, já corrigido para `index_of_try`).
+
+**Medições de smoke (não substituem as 3 repetições formais):** `blenderplayer` Release,
+1280×720, vsync OFF, `BGE_RENDER_AHEAD=0`, clock externo, 5 frames de warm-up + 15 medidos.
+
+| Cena | Materiais | Warnings vazios | p50 | Observação |
+|---|---:|---:|---:|---|
+| `City Sample.blend` | 2.887 usados | 480 → **0** | **80,8 ms** | sem crash; processo completo ~17,9 s; screenshot sem artefatos grosseiros |
+| `city_14kmat_nowd.blend` | 14.614 (todos usados) | 0 | 213,4 ms | inalterado; confirma material-bound |
+| `city_one_14kmat.blend` | 852 | 0 | 11,6 ms | sem regressão |
+
+`BLI_test.exe --gtest_filter=vector_set.IndexTry*`: 2 testes, PASSED.
+
+**Leitura:** as otimizações removem trabalho desperdiçado (buckets/arrays vazios e índices
+cruzados) e o O(N²) de startup, mas **não** substituem a consolidação de materiais/texturas. A
+fixture com todos os 14.614 materiais usados permanece ~213 ms/frame. Próximo passo para 60 fps:
+Fase 2 do plano (atlas/dedup para < 100 materiais e < 200 texturas), seguida de 3 repetições
+formais com `BGE_RENDER_PROFILE`/`BGE_GPU_PROFILE`.
+
+**Pendências:** timestamps de startup isolados (`ConvertScene`, `BL_ConvertMesh`,
+`OnConstruction`, carga de texturas, primeiro frame) e A/B de 3 repetições.
+
+
+## Checkpoint City Sample - Startup instrumentado e A/B 3x [PARCIAL] (2026-12-13)
+
+**Mudancas:** novo `BL_StartupProfiler.h` gateado por `BGE_STARTUP_PROFILE` mede
+`ConvertScene`, `BL_ConvertMesh`, criacao de material, `OnConstruction` e o primeiro
+frame; `BL_Converter.cpp`, `BL_DataConversion.cpp` e `LA_Launcher.cpp` chamam o profiler.
+
+**Correcao importante:** `samples/City Sample.blend` foi sobrescrito por um dedup anterior e
+hoje tem 2.944 materiais / 2.958 imagens. A cena original de 560 MB esta em
+`samples/City Sample.blend~`; os 14,6k materiais estao preservados nas fixtures
+`city_14kmat*.blend`.
+
+**Startup (1280x720, vsync off, `BGE_RENDER_AHEAD=0`):**
+
+| Cena | ConvertScene | ConvertMesh | cria material | OnConstruction | 1o frame |
+|---|---:|---:|---:|---:|---:|
+| City dedup (2,9k mat) | 3,0-3,2 s | 1,24-1,37 s | 2-3 ms | 1,4-1,5 ms | 5,6-6,0 s |
+| city_phase1 (2.917 mat) | 2,96 s | 1,22 s | 2,1 ms | 1,5 ms | 5,90 s |
+| city_1mat_nowd (1 mat) | 3,36 s | 1,46 s | 0 ms | 0 ms | 1,47 s |
+| city_14kmat_nowd (14.604 mat) | 3,28 s | 1,37 s | 8,4 ms | 4,1 ms | 12,42 s |
+
+A criacao de material no conversor e desprezivel; o custo por material esta no primeiro frame
+(~0,85-1,2 ms por material), ou seja, compilacao de shader e preparo de texturas na GPU.
+
+**A/B 3x da cena deduplicada:** p50 65,8 / 75,5 / 63,8 ms (p95 71-104 ms, media 36-48 ms,
+2.887 materiais). Controles (1x): `city_phase1` 68,6 ms; `city_1mat_nowd` 4,4 ms;
+`city_14kmat_nowd` 210,5 ms. A ordem de grandeza se mantem (~15x de 1 mat para 2,9k;
+~48x para 14,6k). Distribuicao bimodal; 3 repeticoes formais de 600 frames ainda pendentes.
+
+**Fase 1 parcial:** `city_phase1.blend` = dedup de materiais por assinatura de no + dedup de
+imagens por hash de bytes: 14.614 -> 2.917 materiais e 5.007 -> 2.935 imagens. Aplicar GN,
+remover colecoes-fonte e recomprimir texturas continuam pendentes.
+
+**Proximo passo:** decidir/implementar Fase 2 (atlas para < 100 materiais) ou Fase 3
+(cache de shader por assinatura + lazy init + batching) para 60 fps.
