@@ -52,6 +52,7 @@
 
 #include "BL_DataConversion.h"
 #include "BL_SceneConverter.h"
+#include "BL_StartupProfiler.h"
 #include "DummyPhysicsEnvironment.h"
 #include "EXP_StringValue.h"
 #include "KX_GameObject.h"
@@ -171,6 +172,9 @@ void BL_Converter::ConvertScene(KX_Scene *destinationscene,
                                        bool libloading)
 {
 
+  const bool profile_startup = BLStartupProfile::enabled();
+  const double profile_start = profile_startup ? BLStartupProfile::now_ms() : 0.0;
+
   // Find out which physics engine
   blender::Scene *blenderscene = destinationscene->GetBlenderScene();
 
@@ -223,6 +227,13 @@ void BL_Converter::ConvertScene(KX_Scene *destinationscene,
                            libloading);
 
   m_sceneSlots.emplace(destinationscene, sceneConverter);
+
+  if (profile_startup) {
+    BLStartupProfile::Stats &stats = BLStartupProfile::stats();
+    stats.scene_convert_ms += BLStartupProfile::now_ms() - profile_start;
+    BLStartupProfile::mark_conversion_done();
+    BLStartupProfile::print_summary();
+  }
 }
 
 /** This function removes all entities stored in the converter for that scene
