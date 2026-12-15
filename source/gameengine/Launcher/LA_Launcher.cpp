@@ -38,6 +38,7 @@
 
 #include "BL_Converter.h"
 #include "BL_DataConversion.h"
+#include "BL_StartupProfiler.h"
 #include "CM_Message.h"
 #include "DEV_EventConsumer.h"
 #include "DEV_InputDevice.h"
@@ -515,6 +516,7 @@ bool LA_Launcher::EngineNextFrame()
   if (m_exitRequested == KX_ExitRequest::NO_REQUEST) {
     if (renderFrame) {
       RenderEngine();
+      BLStartupProfile::mark_first_frame();
     }
   }
 
