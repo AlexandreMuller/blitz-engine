@@ -31,6 +31,7 @@
 
 #include "KX_PyConstraintBinding.h"
 
+#include <cstring>
 #include "KX_CharacterWrapper.h"
 #include "KX_ConstraintWrapper.h"
 #include "KX_GameObject.h"  // ConvertPythonToGameObject()
@@ -110,7 +111,9 @@ PyDoc_STRVAR(gPyCreateConstraint__doc__,
              "createConstraint(ob1,ob2,float restLength,float restitution,float damping)\n"
              "");
 PyDoc_STRVAR(gPyCreateVehicle__doc__,
-             "createVehicle(chassis)\n"
+             "createVehicle(chassis, model=None)\n"
+             "model: 'fundamentals' (BlitzVehicle) or 'legacy' (btRaycastVehicle). "
+             "Default: fundamentals (docs/PLANO_VEHICLE_FUNDAMENTALS.md).\n"
              "");
 PyDoc_STRVAR(gPyGetVehicleConstraint__doc__,
              "getVehicleConstraint(int constraintId)\n"
@@ -466,8 +469,13 @@ static PyObject *gPyCreateConstraint(PyObject *self, PyObject *args, PyObject *k
       if (constrainttype == PHY_VEHICLE_CONSTRAINT) {
         EXP_ShowDeprecationWarning("bge.constraints.createConstraint(...)",
                                    "bge.constraints.createVehicle(chassis)");
-        PHY_IVehicle *vehicle = KX_GetPhysicsEnvironment()->CreateVehicle(physctrl);
-
+        /* The deprecated path stays on the legacy btRaycastVehicle, whatever the default of
+         * createVehicle is (plan docs/PLANO_VEHICLE_FUNDAMENTALS.md, section 2.2). */
+        PHY_IVehicle *vehicle = KX_GetPhysicsEnvironment()->CreateVehicle(
+            physctrl, PHY_VEHICLE_MODEL_LEGACY);
+        if (!vehicle) {
+          Py_RETURN_NONE;
+        }
         KX_VehicleWrapper *wrap = new KX_VehicleWrapper(vehicle);
 
         return wrap->NewProxy(true);
@@ -518,13 +526,33 @@ static PyObject *gPyCreateConstraint(PyObject *self, PyObject *args, PyObject *k
   Py_RETURN_NONE;
 }
 
-static PyObject *gPyCreateVehicle(PyObject *self, PyObject *args)
+static PyObject *gPyCreateVehicle(PyObject *self, PyObject *args, PyObject *kwds)
 {
   /* FIXME - physicsid is a long being cast to a pointer, should at least use PyCapsule */
   unsigned long long physicsid = 0;
+  const char *modelName = nullptr;
+  static const char *kwlist[] = {"chassis", "model", nullptr};
 
-  if (!PyArg_ParseTuple(args, "K:createVehicle", &physicsid)) {
+  if (!PyArg_ParseTupleAndKeywords(
+          args, kwds, "K|z:createVehicle", const_cast<char **>(kwlist), &physicsid, &modelName)) {
     return nullptr;
+  }
+
+  PHY_VehicleModel model = PHY_VEHICLE_MODEL_DEFAULT;
+  if (modelName) {
+    if (strcmp(modelName, "fundamentals") == 0) {
+      model = PHY_VEHICLE_MODEL_FUNDAMENTALS;
+    }
+    else if (strcmp(modelName, "legacy") == 0) {
+      model = PHY_VEHICLE_MODEL_LEGACY;
+    }
+    else {
+      PyErr_Format(PyExc_ValueError,
+                   "createVehicle(chassis, model): model must be 'fundamentals' or 'legacy', "
+                   "not '%s'.",
+                   modelName);
+      return nullptr;
+    }
   }
 
   if (!KX_GetPhysicsEnvironment()) {
@@ -536,7 +564,7 @@ static PyObject *gPyCreateVehicle(PyObject *self, PyObject *args)
     return nullptr;
   }
 
-  PHY_IVehicle *vehicle = KX_GetPhysicsEnvironment()->CreateVehicle(physctrl);
+  PHY_IVehicle *vehicle = KX_GetPhysicsEnvironment()->CreateVehicle(physctrl, model);
   if (!vehicle) {
     return nullptr;
   }
@@ -673,7 +701,7 @@ static struct PyMethodDef physicsconstraints_methods[] = {
      (const char *)gPyCreateConstraint__doc__},
     {"createVehicle",
      (PyCFunction)gPyCreateVehicle,
-     METH_VARARGS,
+     METH_VARARGS | METH_KEYWORDS,
      (const char *)gPyCreateVehicle__doc__},
     {"getVehicleConstraint",
      (PyCFunction)gPyGetVehicleConstraint,

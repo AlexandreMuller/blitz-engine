@@ -81,6 +81,17 @@ typedef enum PHY_ConstraintType {
 
 } PHY_ConstraintType;
 
+/// Solver behind a PHY_IVehicle (docs/PLANO_VEHICLE_FUNDAMENTALS.md).
+typedef enum PHY_VehicleModel {
+  PHY_VEHICLE_MODEL_LEGACY = 0,        // btRaycastVehicle (WrapperVehicle)
+  PHY_VEHICLE_MODEL_FUNDAMENTALS = 1,  // BlitzVehicle (Vehicle Fundamentals)
+} PHY_VehicleModel;
+
+/** Model used by bge.constraints.createVehicle when the caller does not pass one.
+ * M1: FUNDAMENTALS (plan, section 2.2); old scripts select the legacy solver with
+ * model="legacy". */
+constexpr PHY_VehicleModel PHY_VEHICLE_MODEL_DEFAULT = PHY_VEHICLE_MODEL_FUNDAMENTALS;
+
 typedef enum PHY_ShapeType {
   PHY_SHAPE_NONE,
   PHY_SHAPE_BOX,

@@ -75,7 +75,8 @@ class DummyPhysicsEnvironment : public PHY_IPhysicsEnvironment {
                                             float axis2Z = 0,
                                             int flag = 0,
                                             bool replicate_dupli = false);
-  virtual PHY_IVehicle *CreateVehicle(PHY_IPhysicsController *ctrl);
+  virtual PHY_IVehicle *CreateVehicle(PHY_IPhysicsController *ctrl,
+                                      PHY_VehicleModel model = PHY_VEHICLE_MODEL_DEFAULT);
 
   virtual void RemoveConstraintById(int constraintid, bool free);
 

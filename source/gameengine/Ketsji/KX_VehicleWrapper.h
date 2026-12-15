@@ -46,6 +46,15 @@ class KX_VehicleWrapper : public EXP_Value {
 
   EXP_PYMETHOD_VARARGS(KX_VehicleWrapper, SetRollInfluence);
 
+  /* Fundamentals model only (BlitzVehicle); legacy vehicles raise NotImplementedError. */
+  EXP_PYMETHOD_VARARGS(KX_VehicleWrapper, SetInput);
+  EXP_PYMETHOD(KX_VehicleWrapper, SetWheelConfig);
+  EXP_PYMETHOD(KX_VehicleWrapper, SetVehicleConfig);
+  EXP_PYMETHOD_VARARGS(KX_VehicleWrapper, SetAntiRoll);
+  EXP_PYMETHOD_VARARGS(KX_VehicleWrapper, GetVehicleState);
+  EXP_PYMETHOD_VARARGS(KX_VehicleWrapper, GetWheelState);
+
+  static PyObject *pyattr_get_model(EXP_PyObjectPlus *self_v, const EXP_PYATTRIBUTE_DEF *attrdef);
   static PyObject *pyattr_get_ray_mask(EXP_PyObjectPlus *self,
                                        const struct EXP_PYATTRIBUTE_DEF *attrdef);
   static int pyattr_set_ray_mask(EXP_PyObjectPlus *self,

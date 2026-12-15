@@ -51,10 +51,16 @@ set(INC_SYS
 )
 
 set(SRC
+  BlitzTireModel.cpp
+  BlitzVehicle.cpp
+  BlitzWheel.cpp
   CcdConstraint.cpp
   CcdPhysicsEnvironment.cpp
   CcdPhysicsController.cpp
 
+  BlitzTireModel.h
+  BlitzVehicle.h
+  BlitzWheel.h
   CcdConstraint.h
   CcdMathUtils.h
   CcdPhysicsController.h

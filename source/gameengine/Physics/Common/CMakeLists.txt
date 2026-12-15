@@ -32,6 +32,7 @@ set(INC_SYS
 )
 
 set(SRC
+  BlitzVehicleConfig.h
   PHY_IConstraint.h
   PHY_DynamicTypes.h
   PHY_ICharacter.h
