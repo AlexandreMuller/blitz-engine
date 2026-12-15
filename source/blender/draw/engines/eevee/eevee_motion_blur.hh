@@ -113,6 +113,11 @@ class MotionBlurModule {
   MotionBlurModule(Instance &inst) : inst_(inst) {};
   ~MotionBlurModule() {};
 
+  bool enabled() const
+  {
+    return enabled_;
+  }
+
   void init();
 
   /* Runs after rendering a sample. */

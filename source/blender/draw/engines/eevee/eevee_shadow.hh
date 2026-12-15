@@ -346,6 +346,11 @@ class ShadowModule {
  public:
   ShadowModule(Instance &inst, ShadowSceneData &data);
 
+  bool enabled() const
+  {
+    return enabled_;
+  }
+
   void init();
 
   void begin_sync();

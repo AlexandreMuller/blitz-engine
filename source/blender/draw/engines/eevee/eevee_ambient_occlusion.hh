@@ -44,6 +44,11 @@ class AmbientOcclusion {
   AmbientOcclusion(Instance &inst, AOData &data) : inst_(inst), data_(data) {};
   ~AmbientOcclusion() {};
 
+  bool render_pass_enabled() const
+  {
+    return render_pass_enabled_;
+  }
+
   void init();
 
   void sync();
