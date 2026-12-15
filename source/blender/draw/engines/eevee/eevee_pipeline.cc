@@ -381,7 +381,10 @@ void Prepass::render(View &view,
   if (assign_if_different(inst_.uniform_data.pipeline.can_raycast, bool32_t(false))) {
     inst_.uniform_data.pipeline.push_update();
   }
-  inst_.manager->submit(pass_, view);
+  {
+    GPUPerfPassLabel _perf_pass("prepass");
+    inst_.manager->submit(pass_, view);
+  }
 
   if (inst_.pipelines.has_raycast && fb_depth_tx) {
     /** WARNING: There are some known issues with copies involving texture views on AMD.
@@ -397,7 +400,10 @@ void Prepass::render(View &view,
     }
     gpu::FrameBuffer *write_fb = GPU_framebuffer_active_get();
     GPU_framebuffer_bind(prepass_hide_from_raycast_fb);
-    inst_.manager->submit(pass_hide_from_raycast_, view);
+    {
+      GPUPerfPassLabel _perf_pass("prepass.hide_from_raycast");
+      inst_.manager->submit(pass_hide_from_raycast_, view);
+    }
     if (write_fb != nullptr) {
       GPU_framebuffer_bind(write_fb);
     }
@@ -705,17 +711,22 @@ void ForwardPipeline::render(View &view,
   }
 
   if (has_opaque_) {
+    GPUPerfPassLabel _perf_pass("fwd.opaque");
     inst_.manager->submit(opaque_ps_, view);
   }
 
   GPU_debug_group_end();
 
   if (has_transparent_) {
+    GPUPerfPassLabel _perf_pass("fwd.transparent");
     inst_.manager->submit(transparent_ps_, view);
   }
 
   combined_fb.bind();
-  inst_.manager->submit(resolve_ps_, view);
+  {
+    GPUPerfPassLabel _perf_pass("fwd.resolve");
+    inst_.manager->submit(resolve_ps_, view);
+  }
 
   transp_buffer_.release();
 }
@@ -1102,6 +1113,35 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat, GPUMa
   return material_pass;
 }
 
+bool DeferredLayer::prepass_required() const
+{
+  /* Raytracing (screen trace + Fast GI) samples the raycast depth copied from the prepass
+   * depth, the prepass normal buffer and the motion vectors for temporal denoising. */
+  if (use_raytracing_) {
+    return true;
+  }
+  /* Film accumulation reprojects history using the motion vectors whenever more than one
+   * sample is accumulated (TAA). */
+  if (inst_.sampling.sample_count() > 1) {
+    return true;
+  }
+  /* Motion blur gathers along the motion vectors. */
+  if (inst_.motion_blur.enabled()) {
+    return true;
+  }
+  /* UPBGE shadow denoising temporally reprojects the direct radiance history. Only when
+   * shadows are actually rendered: with shadows off the denoise has no signal, and the
+   * temporal pass falls back to history-reset on the cleared velocity buffer. */
+  if (use_shadow_denoise_ && inst_.shadows.enabled()) {
+    return true;
+  }
+  /* Ground truth AO reads the prepass normal buffer. */
+  if (inst_.ambient_occlusion.render_pass_enabled()) {
+    return true;
+  }
+  return false;
+}
+
 gpu::Texture *DeferredLayer::render(View &render_view,
                                     Framebuffer &prepass_fb,
                                     Framebuffer &prepass_hide_from_raycast_fb,
@@ -1132,7 +1172,19 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.hiz_buffer.update();
   }
 
-  {
+  if (!prepass_required()) {
+    /* UPBGE Fase 3b: nothing consumes the prepass outputs (raytracing, TAA reprojection,
+     * motion blur, shadow denoise, AO all off) — skip submitting the whole city geometry a
+     * second time. The shared depth-stencil still needs the stencil tag clear that the
+     * prepass used to do, now done on the gbuffer framebuffer (same depth attachment). */
+    GPU_framebuffer_bind(gbuffer_fb);
+    GPU_framebuffer_clear_stencil(gbuffer_fb, 0xFFu);
+    if (!clear_aovs_ps_.is_empty()) {
+      GPU_framebuffer_bind(prepass_fb);
+      inst_.manager->submit(clear_aovs_ps_);
+    }
+  }
+  else {
     DRWGameProfileTimer _profile_setup(profile_game, profile.t_df_setup);
     GPUTimestampScope _gpu_scope("df.prepass"); // UPBGE GPU plan §5
     GPU_framebuffer_bind(prepass_fb);
@@ -1166,7 +1218,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     DRWGameProfileTimer _profile_gbuffer(profile_game, profile.t_df_gbuffer);
     GPUTimestampScope _gpu_scope("df.gbuffer"); // UPBGE GPU plan §5
     inst_.gbuffer.bind(gbuffer_fb);
-    inst_.manager->submit(gbuffer_ps_, render_view);
+    {
+      GPUPerfPassLabel _perf_pass("df.gbuffer");
+      inst_.manager->submit(gbuffer_ps_, render_view);
+    }
   }
 
   /* Only three layers of closures are ever written,. */
@@ -1189,7 +1244,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     }
 
     GPU_framebuffer_bind(combined_fb);
-    inst_.manager->submit(eval_light_ps_, render_view);
+    {
+      GPUPerfPassLabel _perf_pass("df.eval_light");
+      inst_.manager->submit(eval_light_ps_, render_view);
+    }
 
     inst_.subsurface.render(
         direct_radiance_txs_, indirect_result_.closures[0], closure_bits_, render_view);
@@ -1331,7 +1389,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     }
 
     GPU_framebuffer_bind(combined_fb);
-    inst_.manager->submit(combine_ps_, render_view);
+    {
+      GPUPerfPassLabel _perf_pass("df.combine");
+      inst_.manager->submit(combine_ps_, render_view);
+    }
 
     if (use_feedback_output_ && !modify_radiance) {
       /* We skip writing the radiance during the combine pass. Do a simple fast copy. */

@@ -447,6 +447,14 @@ class DeferredLayer : DeferredLayerBase {
   void begin_sync();
   void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
 
+  /**
+   * Whether the geometry prepass is needed this frame. It can be skipped (halving the
+   * per-frame draw submission for heavy scenes) only when nothing consumes its outputs:
+   * raytracing depth/normals, motion vectors (film TAA reprojection, motion blur, shadow
+   * denoise temporal reprojection) and the prepass normal buffer (ambient occlusion).
+   */
+  bool prepass_required() const;
+
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
                              GPUMaterial *gpumat,
                              bool has_motion,
