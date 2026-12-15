@@ -14,6 +14,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
+
+#include <algorithm>
 
 #include "gpu_context_private.hh"
 
@@ -218,6 +221,82 @@ void GPU_perf_counter_drain(uint64_t r_values[GPU_PERF_COUNTER_NUM])
   for (int i = 0; i < GPU_PERF_COUNTER_NUM; i++) {
     r_values[i] = g_counters[i].exchange(0, std::memory_order_relaxed);
   }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Per-pass draw group attribution
+ * \{ */
+
+static std::atomic<uint64_t> g_pass_groups[GPU_PERF_PASS_MAX]{};
+static const char *g_pass_names[GPU_PERF_PASS_MAX]{};
+static std::atomic<int> g_pass_count{0};
+static std::atomic<uint64_t> g_pass_unattributed{};
+static thread_local int g_pass_stack[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+static thread_local int g_pass_stack_len = 0;
+
+GPUPerfPassLabel::GPUPerfPassLabel(const char *name)
+{
+  int slot = -1;
+  if (g_timestamp_enabled.load(std::memory_order_relaxed)) {
+    const int count = g_pass_count.load(std::memory_order_acquire);
+    for (int i = 0; i < count; i++) {
+      if (strcmp(g_pass_names[i], name) == 0) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0 && count < GPU_PERF_PASS_MAX) {
+      int expected = count;
+      if (g_pass_count.compare_exchange_strong(
+              expected, count + 1, std::memory_order_acq_rel))
+      {
+        g_pass_names[count] = name;
+        slot = count;
+      }
+    }
+  }
+  g_pass_stack[g_pass_stack_len < 8 ? g_pass_stack_len : 7] = slot;
+  g_pass_stack_len = std::min(g_pass_stack_len + 1, 8);
+}
+
+GPUPerfPassLabel::~GPUPerfPassLabel()
+{
+  g_pass_stack_len = std::max(g_pass_stack_len - 1, 0);
+}
+
+void GPU_perf_pass_groups_add(uint64_t groups)
+{
+  if (groups == 0) {
+    return;
+  }
+  if (g_pass_stack_len == 0) {
+    g_pass_unattributed.fetch_add(groups, std::memory_order_relaxed);
+    return;
+  }
+  const int slot = g_pass_stack[g_pass_stack_len - 1];
+  if (slot >= 0) {
+    g_pass_groups[slot].fetch_add(groups, std::memory_order_relaxed);
+  }
+  else {
+    g_pass_unattributed.fetch_add(groups, std::memory_order_relaxed);
+  }
+}
+
+int GPU_perf_pass_read(uint64_t r_groups[GPU_PERF_PASS_MAX], const char *r_names[GPU_PERF_PASS_MAX])
+{
+  const int count = std::min(g_pass_count.load(std::memory_order_acquire), GPU_PERF_PASS_MAX);
+  for (int i = 0; i < count; i++) {
+    r_groups[i] = g_pass_groups[i].exchange(0, std::memory_order_relaxed);
+    r_names[i] = g_pass_names[i];
+  }
+  return count;
+}
+
+uint64_t GPU_perf_pass_unattributed_read()
+{
+  return g_pass_unattributed.exchange(0, std::memory_order_relaxed);
 }
 
 /** \} */

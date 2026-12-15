@@ -23,6 +23,7 @@
  *   lobe present in the shader using the correct normal.
  */
 
+#include "GPU_timestamp.hh"
 #include "eevee_ambient_occlusion.hh"
 #include "eevee_instance.hh"
 
@@ -99,6 +100,7 @@ void AmbientOcclusion::render_pass(View &view)
   }
 
   inst_.hiz_buffer.update();
+  GPUPerfPassLabel _perf_pass("ao");
   inst_.manager->submit(render_pass_ps_, view);
 }
 

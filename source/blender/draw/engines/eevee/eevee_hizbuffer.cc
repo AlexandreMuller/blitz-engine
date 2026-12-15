@@ -6,6 +6,7 @@
  * \ingroup eevee
  */
 
+#include "GPU_timestamp.hh"
 #include "eevee_instance.hh"
 
 #include "eevee_hizbuffer.hh"
@@ -106,9 +107,11 @@ void HiZBuffer::update()
   }
 
   if (layer_id_ == -1) {
+    GPUPerfPassLabel _perf_pass("hiz");
     inst_.manager->submit(hiz_update_ps_);
   }
   else {
+    GPUPerfPassLabel _perf_pass("hiz");
     inst_.manager->submit(hiz_update_layer_ps_);
   }
 

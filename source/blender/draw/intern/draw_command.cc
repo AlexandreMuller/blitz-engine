@@ -973,6 +973,7 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
 
   GPU_perf_counter_add(GPU_PERF_COUNTER_DRAW_PROTOTYPES, prototype_count_);
   GPU_perf_counter_add(GPU_PERF_COUNTER_DRAW_GROUPS, group_count_);
+  GPU_perf_pass_groups_add(group_count_);
 
   GPU_debug_group_end();
 }

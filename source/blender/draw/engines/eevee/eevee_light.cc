@@ -8,6 +8,7 @@
  * The light module manages light data buffers and light culling system.
  */
 
+#include "GPU_timestamp.hh"
 #include "draw_debug.hh"
 
 #include "eevee_instance.hh"
@@ -670,8 +671,14 @@ void LightModule::set_view(View &view, const int2 extent)
   culling_data_buf_.view_is_flipped = view.is_inverted();
   culling_data_buf_.push_update();
 
-  inst_.manager->submit(culling_ps_, view);
-  inst_.manager->submit(update_ps_, view);
+  {
+    GPUPerfPassLabel _perf_pass("light.culling");
+    inst_.manager->submit(culling_ps_, view);
+  }
+  {
+    GPUPerfPassLabel _perf_pass("light.update");
+    inst_.manager->submit(update_ps_, view);
+  }
 }
 
 void LightModule::debug_draw(View &view, gpu::FrameBuffer *view_fb)

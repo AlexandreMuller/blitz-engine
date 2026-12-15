@@ -12,6 +12,7 @@
  * Input needs to be jittered so that the filter converges to the right result.
  */
 
+#include "GPU_timestamp.hh"
 #include "BLI_hash_c.hh"
 #include "BLI_rect.hh"
 #include "BLI_set.hh"
@@ -951,7 +952,10 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
   combined_final_tx_ = combined_final_tx;
 
   display_only_ = false;
-  inst_.manager->submit(accumulate_ps_, view);
+  {
+    GPUPerfPassLabel _perf_pass("film.accumulate");
+    inst_.manager->submit(accumulate_ps_, view);
+  }
 
   combined_tx_.swap();
   weight_tx_.swap();

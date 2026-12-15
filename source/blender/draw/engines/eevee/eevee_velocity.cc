@@ -11,6 +11,7 @@
  * It is the module that tracks the objects between frames updates.
  */
 
+#include "GPU_timestamp.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_object.hh"
 #include "BLI_map.hh"
@@ -298,7 +299,10 @@ void VelocityModule::geometry_steps_fill()
   }
 
   copy_ps.barrier(GPU_BARRIER_SHADER_STORAGE);
-  inst_.manager->submit(copy_ps);
+  {
+    GPUPerfPassLabel _perf_pass("velocity");
+    inst_.manager->submit(copy_ps);
+  }
 
   DRW_submission_end();
 

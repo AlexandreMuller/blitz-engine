@@ -1472,7 +1472,10 @@ void ShadowModule::render(View &view, int2 extent)
       }
       DRWGameViewWorkScope view_work_scope(DRWGameViewWorkPhase::Shadow,
                                            uint32_t(shadow_multi_view_.view_len()));
-      inst_.manager->submit(tilemap_update_ps_, view);
+      {
+        GPUPerfPassLabel _perf_pass("shadow.tilemap_update");
+        inst_.manager->submit(tilemap_update_ps_, view);
+      }
       if (gpu_scopes) {
         GPU_timestamp_scope_end();
       }

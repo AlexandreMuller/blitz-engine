@@ -642,6 +642,7 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
       fast_gi_tracing_dispatch_buf_.clear_to_zero();
       fast_gi_denoise_dispatch_buf_.clear_to_zero();
       /* UPBGE GPU plan §5: one GPU timestamp scope per FastGI stage. */
+      GPUPerfPassLabel _perf_pass_fastgi("rt.fast_gi");
       {
         GPUTimestampScope _gpu_scope("fastgi.schedule");
         inst_.manager->submit(fast_gi_schedule_ps_);
