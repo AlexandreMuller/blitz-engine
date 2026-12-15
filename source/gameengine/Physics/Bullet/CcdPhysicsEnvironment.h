@@ -39,6 +39,7 @@
 class btTypedConstraint;
 class btDispatcher;
 class WrapperVehicle;
+class BlitzVehicle;
 class btPersistentManifold;
 class btBroadphaseInterface;
 struct btDbvtBroadphase;
@@ -64,6 +65,8 @@ class CcdPhysicsEnvironment : public PHY_IPhysicsEnvironment {
   void RemoveVehicle(WrapperVehicle *vehicle, bool free);
   /// Remove vehicle wrapper used by a physics controller used as chassis.
   void RemoveVehicle(CcdPhysicsController *ctrl, bool free);
+  /// Remove a "fundamentals" vehicle (BlitzVehicle).
+  void RemoveVehicle(BlitzVehicle *vehicle, bool free);
   /// Restore the constraint if the owner and target are presents.
   void RestoreConstraint(CcdPhysicsController *ctrl, btTypedConstraint *con);
 
@@ -174,7 +177,8 @@ class CcdPhysicsEnvironment : public PHY_IPhysicsEnvironment {
                                             float axis2Z = 0,
                                             int flag = 0,
                                             bool replicate_dupli = false);
-  virtual PHY_IVehicle *CreateVehicle(PHY_IPhysicsController *ctrl);
+  virtual PHY_IVehicle *CreateVehicle(PHY_IPhysicsController *ctrl,
+                                      PHY_VehicleModel model = PHY_VEHICLE_MODEL_DEFAULT);
 
   virtual void RemoveConstraintById(int constraintid, bool free);
 
@@ -288,6 +292,8 @@ class CcdPhysicsEnvironment : public PHY_IPhysicsEnvironment {
   void *m_triggerCallbacksUserPtrs[PHY_NUM_RESPONSE];
 
   std::vector<WrapperVehicle *> m_wrapperVehicles;
+  /// Vehicles of the "fundamentals" model, registered in the world as btActionInterface.
+  std::vector<BlitzVehicle *> m_blitzVehicles;
 
   /** use explicit btSoftRigidDynamicsWorld/btDiscreteDynamicsWorld* so that we have access to
    * btDiscreteDynamicsWorld::addRigidBody(body,filter,group)

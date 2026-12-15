@@ -101,7 +101,8 @@ PHY_IConstraint *DummyPhysicsEnvironment::CreateConstraint(class PHY_IPhysicsCon
   return nullptr;
 }
 
-PHY_IVehicle *DummyPhysicsEnvironment::CreateVehicle(PHY_IPhysicsController *ctrl)
+PHY_IVehicle *DummyPhysicsEnvironment::CreateVehicle(PHY_IPhysicsController *ctrl,
+                                                     PHY_VehicleModel model)
 {
   return nullptr;
 }

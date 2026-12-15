@@ -8,6 +8,7 @@
 // PHY_IVehicle provides a generic interface for (raycast based) vehicles. Mostly targetting 4
 // wheel cars and 2 wheel motorbikes.
 
+#include "BlitzVehicleConfig.h"
 #include "PHY_DynamicTypes.h"
 
 #include "MT_Quaternion.h"
@@ -57,4 +58,57 @@ class PHY_IVehicle {
 
   virtual void SetRayCastMask(short mask) = 0;
   virtual short GetRayCastMask() const = 0;
+
+  // ---------------------------------------------------------------------------------------------
+  // Extended interface of the "fundamentals" model (BlitzVehicle), see
+  // docs/PLANO_VEHICLE_FUNDAMENTALS.md. Defaults are no-ops that return false, which is what the
+  // legacy btRaycastVehicle wrapper keeps; callers (KX_VehicleWrapper) turn `false` into a clear
+  // Python error.
+  // ---------------------------------------------------------------------------------------------
+
+  virtual PHY_VehicleModel GetModel() const
+  {
+    return PHY_VEHICLE_MODEL_LEGACY;
+  }
+
+  virtual bool SetVehicleConfig(const BlitzVehicleConfig & /*config*/)
+  {
+    return false;
+  }
+
+  virtual bool GetVehicleConfig(BlitzVehicleConfig & /*config*/) const
+  {
+    return false;
+  }
+
+  virtual bool SetWheelConfig(int /*wheelIndex*/, const BlitzWheelConfig & /*config*/)
+  {
+    return false;
+  }
+
+  virtual bool GetWheelConfig(int /*wheelIndex*/, BlitzWheelConfig & /*config*/) const
+  {
+    return false;
+  }
+
+  /// Anti-roll bar between two wheels (reference: Anti-roll bar), rate in N/m; 0 removes it.
+  virtual bool SetAntiRoll(int /*wheelA*/, int /*wheelB*/, float /*rate*/)
+  {
+    return false;
+  }
+
+  virtual bool SetInput(const BlitzVehicleInput & /*input*/)
+  {
+    return false;
+  }
+
+  virtual bool GetVehicleState(BlitzVehicleState & /*state*/) const
+  {
+    return false;
+  }
+
+  virtual bool GetWheelState(int /*wheelIndex*/, BlitzWheelState & /*state*/) const
+  {
+    return false;
+  }
 };

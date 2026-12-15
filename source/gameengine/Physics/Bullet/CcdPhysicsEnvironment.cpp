@@ -34,6 +34,7 @@
 #include "BulletSoftBody/btSoftRigidDynamicsWorld.h"
 
 #include "BL_SceneConverter.h"
+#include "BlitzVehicle.h"
 #include "CM_List.h"
 #include "CcdConstraint.h"
 #include "KX_GameObject.h"
@@ -443,6 +444,11 @@ void CcdPhysicsEnvironment::AddCcdPhysicsController(CcdPhysicsController *ctrl)
         m_dynamicsWorld->addVehicle(vehicle);
       }
     }
+    for (BlitzVehicle *blitzVehicle : m_blitzVehicles) {
+      if (blitzVehicle->GetChassis() == ctrl) {
+        m_dynamicsWorld->addAction(blitzVehicle);
+      }
+    }
   }
   else {
     if (ctrl->GetSoftBody()) {
@@ -506,8 +512,31 @@ void CcdPhysicsEnvironment::RemoveVehicle(WrapperVehicle *vehicle, bool free)
   }
 }
 
+void CcdPhysicsEnvironment::RemoveVehicle(BlitzVehicle *vehicle, bool free)
+{
+  m_dynamicsWorld->removeAction(vehicle);
+  if (free) {
+    CM_ListRemoveIfFound(m_blitzVehicles, vehicle);
+    delete vehicle;
+  }
+}
+
 void CcdPhysicsEnvironment::RemoveVehicle(CcdPhysicsController *ctrl, bool free)
 {
+  for (std::vector<BlitzVehicle *>::iterator it = m_blitzVehicles.begin();
+       it != m_blitzVehicles.end();) {
+    BlitzVehicle *vehicle = *it;
+    if (vehicle->GetChassis() == ctrl) {
+      m_dynamicsWorld->removeAction(vehicle);
+      if (free) {
+        it = m_blitzVehicles.erase(it);
+        delete vehicle;
+        continue;
+      }
+    }
+    ++it;
+  }
+
   for (std::vector<WrapperVehicle *>::iterator it = m_wrapperVehicles.begin();
        it != m_wrapperVehicles.end();) {
     WrapperVehicle *vehicle = *it;
@@ -714,6 +743,10 @@ bool CcdPhysicsEnvironment::ProceedDeltaTime(double curTime, float timeStep, flo
   for (i = 0; i < m_wrapperVehicles.size(); i++) {
     WrapperVehicle *veh = m_wrapperVehicles[i];
     veh->SyncWheels();
+  }
+
+  for (BlitzVehicle *blitzVehicle : m_blitzVehicles) {
+    blitzVehicle->SyncWheels();
   }
 
   CallbackTriggers();
@@ -1047,9 +1080,14 @@ void CcdPhysicsEnvironment::RemoveConstraintById(int constraintId, bool free)
     }
   }
 
-  WrapperVehicle *vehicle = static_cast<WrapperVehicle *>(GetVehicleConstraint(constraintId));
-  if (vehicle) {
-    RemoveVehicle(vehicle, free);
+  PHY_IVehicle *phyVehicle = GetVehicleConstraint(constraintId);
+  if (phyVehicle) {
+    if (phyVehicle->GetModel() == PHY_VEHICLE_MODEL_FUNDAMENTALS) {
+      RemoveVehicle(static_cast<BlitzVehicle *>(phyVehicle), free);
+    }
+    else {
+      RemoveVehicle(static_cast<WrapperVehicle *>(phyVehicle), free);
+    }
   }
 }
 
@@ -1347,6 +1385,7 @@ void CcdPhysicsEnvironment::MergeEnvironment(PHY_IPhysicsEnvironment *other_env)
 CcdPhysicsEnvironment::~CcdPhysicsEnvironment()
 {
   m_wrapperVehicles.clear();
+  m_blitzVehicles.clear();
 
   // m_broadphase->DestroyScene();
   // delete broadphase ? release reference on broadphase ?
@@ -1568,6 +1607,11 @@ PHY_IVehicle *CcdPhysicsEnvironment::GetVehicleConstraint(int constraintId)
     WrapperVehicle *wrapperVehicle = m_wrapperVehicles[i];
     if (wrapperVehicle->GetVehicle()->getUserConstraintId() == constraintId)
       return wrapperVehicle;
+  }
+
+  for (BlitzVehicle *blitzVehicle : m_blitzVehicles) {
+    if (blitzVehicle->GetUserConstraintId() == constraintId)
+      return blitzVehicle;
   }
 
   return nullptr;
@@ -1967,8 +2011,22 @@ PHY_IConstraint *CcdPhysicsEnvironment::CreateConstraint(class PHY_IPhysicsContr
   return constraintData;
 }
 
-PHY_IVehicle *CcdPhysicsEnvironment::CreateVehicle(PHY_IPhysicsController *ctrl)
+PHY_IVehicle *CcdPhysicsEnvironment::CreateVehicle(PHY_IPhysicsController *ctrl,
+                                                   PHY_VehicleModel model)
 {
+  if (model == PHY_VEHICLE_MODEL_FUNDAMENTALS) {
+    btRigidBody *chassisBody = ((CcdPhysicsController *)ctrl)->GetRigidBody();
+    if (!chassisBody) {
+      return nullptr;
+    }
+
+    BlitzVehicle *blitzVehicle = new BlitzVehicle(chassisBody, ctrl, gConstraintUid++);
+    m_blitzVehicles.push_back(blitzVehicle);
+    /* Stepped by btDiscreteDynamicsWorld::updateActions after the solver (see BlitzVehicle.h). */
+    m_dynamicsWorld->addAction(blitzVehicle);
+    return blitzVehicle;
+  }
+
   const btRaycastVehicle::btVehicleTuning tuning = btRaycastVehicle::btVehicleTuning();
   BlenderVehicleRaycaster *raycaster = new BlenderVehicleRaycaster(m_dynamicsWorld);
   btRaycastVehicle *vehicle = new btRaycastVehicle(
