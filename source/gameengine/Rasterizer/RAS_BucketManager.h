@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include <unordered_map>
 #include <vector>
 
 #include "MT_Transform.h"
@@ -55,6 +56,10 @@ class RAS_BucketManager {
   };
 
   BucketList m_buckets[NUM_BUCKET_TYPE];
+
+  /** Lookup table for FindBucket so that material lookup is not linear in the number of
+   * buckets. Scenes with thousands of distinct materials otherwise become O(N²) at load. */
+  std::unordered_map<RAS_IPolyMaterial *, RAS_MaterialBucket *> m_bucketMap;
 
  public:
   /** Initialize bucket manager

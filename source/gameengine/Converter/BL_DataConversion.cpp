@@ -81,6 +81,7 @@
 
 #include "BL_ArmatureObject.h"
 #include "BL_SceneConverter.h"
+#include "BL_StartupProfiler.h"
 #include "BL_ConvertActuators.h"
 #include "BL_ConvertControllers.h"
 #include "BL_ConvertProperties.h"
@@ -330,7 +331,7 @@ static int GetPolygonMaterialIndex(const VArray<int> mat_indices, const blender:
 
   /* Random attempt to fix issue related to boolean exact solver
    * https://github.com/UPBGE/upbge/issues/1789 */
-  if (r > me->totcol - 1) {
+  if (r < 0 || r > me->totcol - 1) {
     r = 0;
   }
   return r;
@@ -347,6 +348,11 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
 {
   RAS_MeshObject *meshobj;
   int lightlayer = blenderobj ? blenderobj->lay : (1 << 20) - 1;  // all layers if no object.
+
+  const bool profile_startup = BLStartupProfile::enabled();
+  const double profile_mesh_start = profile_startup ? BLStartupProfile::now_ms() : 0.0;
+  double profile_material_ms = 0.0;
+  double profile_on_construction_ms = 0.0;
 
   // Without checking names, we get some reuse we don't want that can cause
   // problems with material LoDs.
@@ -379,7 +385,7 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
   StringRefNull active_uv_name = final_me->active_uv_map_name();
   unsigned short activeUv = 0;
   if (uvLayers > 0) {
-    const int active_uv_index = uv_names.index_of(active_uv_name);
+    const int active_uv_index = uv_names.index_of_try(active_uv_name);
     activeUv = static_cast<unsigned short>(active_uv_index >= 0 ? active_uv_index : 0);
   }
 
@@ -449,8 +455,27 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
   const unsigned short totmat = max_ii(final_me->totcol, 1);
   std::vector<ConvertedMaterial> convertedMats(totmat);
 
-  // Convert all the materials contained in the mesh.
+  const VArray<int> material_indices = *attributes.lookup_or_default<int>(
+      "material_index", bke::AttrDomain::Face, 0);
+
+  /* Only material slots that are actually referenced by a face need a bucket and
+   * display array. Meshes with many imported slots (e.g. City Sample districts with
+   * thousands of slots) often leave most of them unused; creating a material, bucket
+   * and display array for each one is a large startup and per-frame cost, and generates
+   * empty draw groups. Mark the referenced slots first so they can be skipped. */
+  std::vector<bool> used_materials(totmat, false);
+  for (int face_i = 0; face_i < final_me->faces_num; ++face_i) {
+    const int mat_nr = GetPolygonMaterialIndex(material_indices, final_me, face_i);
+    used_materials[mat_nr] = true;
+  }
+
+  // Convert only the materials actually used by the mesh.
   for (unsigned short i = 0; i < totmat; ++i) {
+    if (!used_materials[i]) {
+      convertedMats[i] = {nullptr, nullptr};
+      continue;
+    }
+
     blender::Material *ma = nullptr;
     if (blenderobj) {
       ma = BKE_object_material_get(ob_eval, i + 1);
@@ -463,16 +488,17 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
       ma = BKE_material_default_empty();
     }
 
+    const double profile_mat_start = profile_startup ? BLStartupProfile::now_ms() : 0.0;
     RAS_MaterialBucket *bucket = BL_material_from_mesh(
         ma, lightlayer, scene, rasty, converter, converting_during_runtime);
     RAS_MeshMaterial *meshmat = meshobj->AddMaterial(bucket, i, vertformat);
+    if (profile_startup) {
+      profile_material_ms += BLStartupProfile::now_ms() - profile_mat_start;
+    }
 
     convertedMats[i] = {ma,
                         meshmat};
   }
-
-  const VArray<int> material_indices = *attributes.lookup_or_default<int>(
-      "material_index", bke::AttrDomain::Face, 0);
 
   const VArray<bool> sharp_faces =
       attributes.lookup_or_default<bool>("sharp_face", bke::AttrDomain::Face, false).varray;
@@ -485,9 +511,12 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
   const blender::Span<int> tri_faces = final_me->corner_tri_faces();
   const blender::Span<int> corner_verts = final_me->corner_verts();
 
-  // Prepare an array to store the indices of already added vertices (for each Blender vertex)
-  std::vector<unsigned int> vertices(totverts, -1);
-
+  /* Vertices must be resolved per material display array. A single cache shared by all
+   * materials is wrong: a Blender vertex used by faces of different materials would be
+   * attributed only to the first material's display array, leaving the other materials with
+   * empty arrays and polygons referencing indices from the wrong array. RAS_MeshObject::
+   * AddVertex already keeps a per-display-array shared vertex map and also splits vertices for
+   * UV seams and flat shading, so it is used directly here. */
   for (int tri_i = 0; tri_i < tris.size(); ++tri_i) {
     int face_i = tri_faces[tri_i];
     int mat_nr = GetPolygonMaterialIndex(material_indices, final_me, face_i);
@@ -500,31 +529,27 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
       int corner = tris[tri_i][j];
       int vert_i = corner_verts[corner];
 
-      // If the vertex has not been added yet, add it
-      if (vertices[vert_i] == -1) {
-        const float *vp = &positions[vert_i][0];
-        const MT_Vector3 pt(vp);
+      const float *vp = &positions[vert_i][0];
+      const MT_Vector3 pt(vp);
 
-        // Normal: flat or smooth
-        const bool flat = !sharp_faces.is_empty() && sharp_faces[face_i];
-        const float3 normal = flat ? face_normals[face_i] : vertex_normals[vert_i];
-        const MT_Vector3 no(normal.x, normal.y, normal.z);
+      // Normal: flat or smooth
+      const bool flat = !sharp_faces.is_empty() && sharp_faces[face_i];
+      const float3 normal = flat ? face_normals[face_i] : vertex_normals[vert_i];
+      const MT_Vector3 no(normal.x, normal.y, normal.z);
 
-        int tangent_layer = layersInfo.activeUv;
-        MT_Vector4 tan(0.0f, 0.0f, 0.0f, 0.0f);
-        if (!tangent.is_empty() && tangent_layer < tangent.size() &&
-            vert_i < tangent[tangent_layer].size())
-        {
-          const float4 &t = tangent[tangent_layer][vert_i];
-          tan = MT_Vector4(t.x, t.y, t.z, t.w);
-        }
-        MT_Vector2 uvs[BL_Texture::MaxUnits];
-        unsigned int rgba[BL_Texture::MaxUnits];
-        BL_GetUvRgba(layersInfo.layers, corner, uvs, rgba, uvLayers, colorLayers);
-
-        vertices[vert_i] = meshobj->AddVertex(meshmat, pt, uvs, tan, rgba, no, flat, vert_i);
+      int tangent_layer = layersInfo.activeUv;
+      MT_Vector4 tan(0.0f, 0.0f, 0.0f, 0.0f);
+      if (!tangent.is_empty() && tangent_layer < tangent.size() &&
+          vert_i < tangent[tangent_layer].size())
+      {
+        const float4 &t = tangent[tangent_layer][vert_i];
+        tan = MT_Vector4(t.x, t.y, t.z, t.w);
       }
-      tri_indices[j] = vertices[vert_i];
+      MT_Vector2 uvs[BL_Texture::MaxUnits];
+      unsigned int rgba[BL_Texture::MaxUnits];
+      BL_GetUvRgba(layersInfo.layers, corner, uvs, rgba, uvLayers, colorLayers);
+
+      tri_indices[j] = meshobj->AddVertex(meshmat, pt, uvs, tan, rgba, no, flat, vert_i);
     }
 
     // Add the triangle
@@ -542,8 +567,21 @@ RAS_MeshObject *BL_ConvertMesh(Mesh *mesh,
   if (!libloading) {
     for (unsigned short i = 0, num = meshobj->NumMaterials(); i < num; ++i) {
       RAS_MeshMaterial *mmat = meshobj->GetMeshMaterial(i);
+      const double profile_onc_start = profile_startup ? BLStartupProfile::now_ms() : 0.0;
       mmat->GetBucket()->GetPolyMaterial()->OnConstruction();
+      if (profile_startup) {
+        profile_on_construction_ms += BLStartupProfile::now_ms() - profile_onc_start;
+      }
     }
+  }
+
+  if (profile_startup) {
+    BLStartupProfile::Stats &stats = BLStartupProfile::stats();
+    stats.convert_mesh_ms += BLStartupProfile::now_ms() - profile_mesh_start;
+    stats.material_create_ms += profile_material_ms;
+    stats.on_construction_ms += profile_on_construction_ms;
+    stats.meshes += 1;
+    stats.materials += meshobj->NumMaterials();
   }
 
   converter->RegisterGameMesh(meshobj, mesh);

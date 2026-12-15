@@ -55,10 +55,9 @@ RAS_MaterialBucket *RAS_BucketManager::FindBucket(RAS_IPolyMaterial *material, b
 {
   bucketCreated = false;
 
-  for (RAS_MaterialBucket *bucket : m_buckets[ALL_BUCKET]) {
-    if (bucket->GetPolyMaterial() == material) {
-      return bucket;
-    }
+  const auto found = m_bucketMap.find(material);
+  if (found != m_bucketMap.end()) {
+    return found->second;
   }
 
   RAS_MaterialBucket *bucket = new RAS_MaterialBucket(material);
@@ -66,6 +65,7 @@ RAS_MaterialBucket *RAS_BucketManager::FindBucket(RAS_IPolyMaterial *material, b
 
   // Used to free the bucket.
   m_buckets[ALL_BUCKET].push_back(bucket);
+  m_bucketMap[material] = bucket;
   return bucket;
 }
 
@@ -83,6 +83,7 @@ void RAS_BucketManager::RemoveMaterial(RAS_IPolyMaterial *mat)
       if (mat == bucket->GetPolyMaterial()) {
         it = buckets.erase(it);
         if (i == ALL_BUCKET) {
+          m_bucketMap.erase(bucket->GetPolyMaterial());
           delete bucket;
         }
       }
@@ -101,4 +102,9 @@ void RAS_BucketManager::MergeBucketManager(RAS_BucketManager *other)
     buckets.insert(buckets.begin(), otherbuckets.begin(), otherbuckets.end());
     otherbuckets.clear();
   }
+
+  for (const auto &item : other->m_bucketMap) {
+    m_bucketMap[item.first] = item.second;
+  }
+  other->m_bucketMap.clear();
 }
