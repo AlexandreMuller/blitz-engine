@@ -807,6 +807,13 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
 
 void DeferredLayer::begin_sync()
 {
+  /* UPBGE Fase 3b (3/3): os leafs "Merged" do prepass são recriados sob demanda a cada sync. */
+  for (bool double_sided : {false, true}) {
+    for (bool moving : {false, true}) {
+      merged_prepass_subs_[double_sided][moving] = nullptr;
+    }
+  }
+
   /* Make alpha hash scale sub-pixel so that it converges to a noise free image.
    * If there is motion, use pixel scale for stability. */
   bool alpha_hash_subpixel_scale = !inst_.is_viewport() || !inst_.velocity.camera_has_motion();
@@ -1087,6 +1094,29 @@ PassMain::Sub *DeferredLayer::prepass_add(blender::Material *blender_mat,
   return prepass_.add(blender_mat, gpumat, has_motion, hide_from_raycast);
 }
 
+PassMain::Sub *DeferredLayer::merged_prepass_sub_get(bool double_sided, bool has_motion)
+{
+  PassMain::Sub *&merged_sub = merged_prepass_subs_[double_sided][has_motion];
+  if (merged_sub == nullptr) {
+    PassMain::Sub *bucket = prepass_.bucket_sub_get(
+        false, double_sided, has_motion, false /*write id*/);
+    if (bucket == nullptr) {
+      return nullptr;
+    }
+    /* Mesmo shader (e estado) que o caminho por material usaria para materiais opacos
+     * "plain": o prepass não avalia o node tree do material, então o shader default do
+     * material de superfície é semanticamente idêntico para todos eles. */
+    merged_sub = &bucket->sub("Merged");
+    blender::Material *default_mat = inst_.materials.default_surface;
+    const eMaterialPipeline pipeline = has_motion ? MAT_PIPE_PREPASS_DEFERRED_VELOCITY :
+                                                    MAT_PIPE_PREPASS_DEFERRED;
+    GPUMaterial *gpumat = inst_.shaders.material_shader_get(
+        default_mat, default_mat->nodetree, pipeline, MAT_GEOM_MESH, false, nullptr);
+    merged_sub->material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
+  }
+  return merged_sub;
+}
+
 PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat, GPUMaterial *gpumat)
 {
   eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
@@ -1111,35 +1141,6 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat, GPUMa
   material_pass->state_stencil(0xFFu, material_stencil_bits, 0xFFu);
 
   return material_pass;
-}
-
-bool DeferredLayer::prepass_required() const
-{
-  /* Raytracing (screen trace + Fast GI) samples the raycast depth copied from the prepass
-   * depth, the prepass normal buffer and the motion vectors for temporal denoising. */
-  if (use_raytracing_) {
-    return true;
-  }
-  /* Film accumulation reprojects history using the motion vectors whenever more than one
-   * sample is accumulated (TAA). */
-  if (inst_.sampling.sample_count() > 1) {
-    return true;
-  }
-  /* Motion blur gathers along the motion vectors. */
-  if (inst_.motion_blur.enabled()) {
-    return true;
-  }
-  /* UPBGE shadow denoising temporally reprojects the direct radiance history. Only when
-   * shadows are actually rendered: with shadows off the denoise has no signal, and the
-   * temporal pass falls back to history-reset on the cleared velocity buffer. */
-  if (use_shadow_denoise_ && inst_.shadows.enabled()) {
-    return true;
-  }
-  /* Ground truth AO reads the prepass normal buffer. */
-  if (inst_.ambient_occlusion.render_pass_enabled()) {
-    return true;
-  }
-  return false;
 }
 
 gpu::Texture *DeferredLayer::render(View &render_view,
@@ -1172,19 +1173,12 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.hiz_buffer.update();
   }
 
-  if (!prepass_required()) {
-    /* UPBGE Fase 3b: nothing consumes the prepass outputs (raytracing, TAA reprojection,
-     * motion blur, shadow denoise, AO all off) — skip submitting the whole city geometry a
-     * second time. The shared depth-stencil still needs the stencil tag clear that the
-     * prepass used to do, now done on the gbuffer framebuffer (same depth attachment). */
-    GPU_framebuffer_bind(gbuffer_fb);
-    GPU_framebuffer_clear_stencil(gbuffer_fb, 0xFFu);
-    if (!clear_aovs_ps_.is_empty()) {
-      GPU_framebuffer_bind(prepass_fb);
-      inst_.manager->submit(clear_aovs_ps_);
-    }
-  }
-  else {
+  /* UPBGE Fase 3b (REJEITADA, ver docs/PLANO_PERFORMANCE_CITY_SAMPLE.md §7.9): pular o
+   * prepass quando "nenhum consumidor" está ativo destrói a imagem — o gbuffer e o
+   * forward opaco reconstróem a profundidade da cena com DRW_STATE_DEPTH_EQUAL contra a
+   * saída deste pass, então ele é dependência estrutural do pipeline (não só early-z).
+   * O gate por consumidor (RT/TAA/motion blur/denoise/AO) foi removido. */
+  {
     DRWGameProfileTimer _profile_setup(profile_game, profile.t_df_setup);
     GPUTimestampScope _gpu_scope("df.prepass"); // UPBGE GPU plan §5
     GPU_framebuffer_bind(prepass_fb);
@@ -1263,7 +1257,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
    * active even with no valid history). */
   {
     DRWGameProfileTimer _profile_denoise(profile_game, profile.t_df_denoise);
-    denoise_synced_ = use_shadow_denoise_;
+    /* UPBGE Fase 3b: o denoiser reprojeta o histórico de radiância direta usando a
+     * profundidade do prepass e o velocity buffer. Com sombras desligadas ele não tem
+     * sinal — rodar seria desperdiçar ~1 ms de GPU e submissão por frame. */
+    denoise_synced_ = use_shadow_denoise_ && inst_.shadows.enabled();
     if (denoise_synced_) {
       RenderBuffers &rbuffers = inst_.render_buffers;
       VelocityModule &velocity = inst_.velocity;

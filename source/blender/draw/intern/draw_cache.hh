@@ -53,6 +53,7 @@ Batch *DRW_cache_object_surface_get(Object *ob);
 Batch *DRW_cache_object_loose_edges_get(Object *ob);
 Span<Batch *> DRW_cache_object_surface_material_get(Object *ob,
                                                     Span<const GPUMaterial *> materials);
+Batch *DRW_cache_object_surface_material_range_get(Object *ob, int first_mat, int last_mat);
 Batch *DRW_cache_object_face_wireframe_get(const Scene *scene, Object *ob);
 gpu::BottomLevelAS *DRW_cache_object_surface_blas_get(Object *ob);
 

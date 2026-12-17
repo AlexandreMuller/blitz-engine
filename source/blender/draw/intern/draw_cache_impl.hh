@@ -225,6 +225,7 @@ Batch *DRW_mesh_batch_cache_get_paint_overlay_edges(Mesh &mesh);
 Span<Batch *> DRW_mesh_batch_cache_get_surface_shaded(Object &object,
                                                       Mesh &mesh,
                                                       Span<const GPUMaterial *> materials);
+Batch *DRW_mesh_batch_cache_get_surface_material_range(Mesh &mesh, int first_mat, int last_mat);
 
 Span<Batch *> DRW_mesh_batch_cache_get_surface_texpaint(Object &object, Mesh &mesh);
 Batch *DRW_mesh_batch_cache_get_surface_texpaint_single(Object &object, Mesh &mesh);

@@ -71,7 +71,8 @@ class SyncModule {
 
  private:
   void sync_common_passes(const Material &material,
-                          FunctionRef<void(const MaterialPass &)> sync_cb);
+                          FunctionRef<void(const MaterialPass &)> sync_cb,
+                          bool skip_prepass = false);
   void sync_volume_passes(const ObjectHandle &ob_handle,
                           const Material &material,
                           FunctionRef<void(const MaterialPass &, int)> sync_cb);

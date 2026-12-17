@@ -12,6 +12,7 @@
 #include "BLI_enum_flags.hh"
 #include "BLI_map.hh"
 #include "BLI_math_matrix_types.hh"
+#include "BLI_vector.hh"
 
 #include "DNA_view3d_enums.h"
 
@@ -296,6 +297,15 @@ struct MeshBatchCache {
   /* Index buffer per material. These are sub-ranges of `ibo.tris`. */
   Array<gpu::IndexBufPtr> tris_per_mat;
   Array<Batch *> surface_per_mat;
+  /* UPBGE: cached contiguous material ranges sharing `final.buff` VBOs, used to merge
+   * opaque prepass draw calls across multiple material slots. */
+  struct MergedMaterialRange {
+    int first_mat = -1;
+    int last_mat = -1;
+    gpu::IndexBufPtr ibo;
+    Batch *batch = nullptr;
+  };
+  Vector<MergedMaterialRange> surface_merged_ranges;
   gpu::BottomLevelAS *surface_blas;
 
   DRWSubdivCache *subdiv_cache;

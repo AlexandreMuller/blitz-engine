@@ -120,6 +120,14 @@ static void discard_buffers(MeshBatchCache &cache,
       cache.batch_ready &= ~(MBC_SURFACE | MBC_SURFACE_PER_MAT);
     }
   }
+  if (!cache.surface_merged_ranges.is_empty() &&
+      batch_contains_data(*cache.surface_merged_ranges.first().batch->gpu_batch()))
+  {
+    for (MeshBatchCache::MergedMaterialRange &range : cache.surface_merged_ranges) {
+      MEM_SAFE_DELETE(range.batch);
+    }
+    cache.surface_merged_ranges.clear();
+  }
 
   for (const VBOType vbo : vbos) {
     cache.final.buff.vbos.remove(vbo);
@@ -625,6 +633,10 @@ static void mesh_batch_cache_clear(MeshBatchCache &cache)
   for (const int i : cache.surface_per_mat.index_range()) {
     MEM_SAFE_DELETE(cache.surface_per_mat[i]);
   }
+  for (MeshBatchCache::MergedMaterialRange &range : cache.surface_merged_ranges) {
+    MEM_SAFE_DELETE(range.batch);
+  }
+  cache.surface_merged_ranges.clear();
 
   mesh_batch_cache_discard_shaded_tri(cache);
   mesh_batch_cache_discard_uvedit(cache);
@@ -793,6 +805,45 @@ Span<Batch *> DRW_mesh_batch_cache_get_surface_shaded(Object &object,
 
   mesh_batch_cache_request_surface_batches(mesh, cache);
   return cache.surface_per_mat;
+}
+
+Batch *DRW_mesh_batch_cache_get_surface_material_range(Mesh &mesh, int first_mat, int last_mat)
+{
+  MeshBatchCache &cache = *mesh_batch_cache_get(mesh);
+  if (first_mat < 0 || last_mat < first_mat || last_mat >= cache.mat_len ||
+      cache.tris_per_mat.is_empty() || !cache.tris_per_mat[first_mat] ||
+      !cache.tris_per_mat[last_mat])
+  {
+    return nullptr;
+  }
+  for (MeshBatchCache::MergedMaterialRange &range : cache.surface_merged_ranges) {
+    if (range.first_mat == first_mat && range.last_mat == last_mat) {
+      return range.batch;
+    }
+  }
+  MeshBufferList &buffers = cache.final.buff;
+  const auto *tris_ibo_slot = buffers.ibos.lookup_ptr(IBOType::Tris);
+  gpu::IndexBuf *tris_ibo = tris_ibo_slot ? tris_ibo_slot->get() : nullptr;
+  if (tris_ibo == nullptr) {
+    return nullptr;
+  }
+  const uint start = cache.tris_per_mat[first_mat]->index_start_get();
+  const uint end = cache.tris_per_mat[last_mat]->index_start_get() +
+                   cache.tris_per_mat[last_mat]->index_len_get();
+  if (end <= start) {
+    return nullptr;
+  }
+  gpu::IndexBufPtr ibo(GPU_indexbuf_create_subrange(tris_ibo, start, end - start));
+  gpu::Batch *gpu_batch = GPU_batch_create(GPU_PRIM_TRIS, nullptr, ibo.get());
+  if (const auto *pos = buffers.vbos.lookup_ptr(VBOType::Position)) {
+    GPU_batch_vertbuf_add(gpu_batch, pos->get(), false);
+  }
+  if (const auto *nor = buffers.vbos.lookup_ptr(VBOType::CornerNormal)) {
+    GPU_batch_vertbuf_add(gpu_batch, nor->get(), false);
+  }
+  Batch *batch = MEM_new<Batch>(__func__, gpu_batch);
+  cache.surface_merged_ranges.append({first_mat, last_mat, std::move(ibo), batch});
+  return batch;
 }
 
 Span<Batch *> DRW_mesh_batch_cache_get_surface_texpaint(Object &object, Mesh &mesh)
