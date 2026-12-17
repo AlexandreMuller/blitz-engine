@@ -700,10 +700,112 @@ Leitura:
 - O custo restante (28 ms) segue concentrado no gbuffer (~5k draws: record 4,1 ms + draw
   7,5 ms + `wait_for_submission` 5,5 ms; `wait_timeline` = 0, ainda CPU-bound) — o próximo
   alvo continua sendo o número de materiais (atlas) ou batching de display arrays.
-- Gate conservador: no player o film não reprojeta via velocity (`use_reprojection_` só em
-  viewport interativa), então a condição `sample_count() > 1` pode ser relaxada no futuro
-  (ganho do skip também com TAA ligado), com validação visual antes.
 - **Pendente:** paridade visual do skip (screenshot A/B com/sem, câmera parada e em movimento).
+  → **Resolvido (2026-12-15): DIVERGENTE, skip rejeitado — §7.9.**
+
+## 7.9 Fase 3b (2/3) — REJEITADA: paridade visual do skip de prepass (2026-12-15)
+
+O A/B de screenshots pendente em §7.8 foi executado e o skip de prepass **rejeitado**:
+a geometria opaca some da imagem quando o prepass é pulado. Os ganhos de §7.8
+(10.034 → 5.019 draws, p50 36,4 → 28,0 ms) mediam um pipeline que descartava metade
+dos draws na profundidade e renderizava só background.
+
+**Método:** harness `areatest_tmp/perf_gpu/ab_prepass_parity.py` + `run_bench.py`
+com `BGE_BENCH_SHOTS`; override de teste `BGE_FORCE_PREPASS=1` no gate (mesma cena,
+mesmo binário, só o prepass forçado/livre). Cena `city_usercfg_taa1_bench.blend`
+(2,9k materiais, RT/sombras/Fast GI off, TAA 1), trajetos still e rottrans, 3
+capturas por trajeto, comparação pixel a pixel (byte + diff máxima/média por canal).
+
+**Evidência (3 rodadas A/B):**
+
+| Rodada | Causa encontrada | Resultado still (f0150) |
+|---|---|---|
+| r1 (skip do commit) | Geometria some: `df.gbuffer` e `fwd.opaque` usam `DRW_STATE_DEPTH_EQUAL` contra a profundidade do prepass; sem prepass, tudo falha no depth test | max 145, ~20% dos pixels ≥16 |
+| r2 (fix denoise gate) | O denoise de sombras (`shd.temporal`+`shd.atrous*`) também lia `depth_tx`/`vector_tx` com sombras off (`denoise_synced_ = use_shadow_denoise_` ignorava `shadows.enabled()`) | idêntico ao r1 — não era a causa principal |
+| r3 (gbuffer/fwd em `LEQUAL`+`WRITE_DEPTH`) | O caminho normal **regrediu** (a duna mudou de iluminação no braço com prepass: rejeição de fragmentos em `LEQUAL` por diferenças de rasterização) | inválido como A/B |
+
+**Conclusão:** o prepass é dependência estrutural do pipeline EEVEE Next (contrato
+`DEPTH_EQUAL` gbuffer/forward + stencil do `StencilClassify`), não uma otimização
+early-z removível por gate de consumidores. O gate e o ramo de skip foram removidos
+(`DeferredLayer::prepass_required()` deletado; comentário de rejeição no render()).
+O §7.7 já antecipava que "merge de prepass no gbuffer é mudança arquitetural maior".
+
+**Subproduto ADOTADO:** fix do denoise — `denoise_synced_ = use_shadow_denoise_ &&
+inst_.shadows.enabled()` (`eevee_pipeline.cc`). Com sombras off o denoise não tem
+sinal (afirmação do próprio gate) e agora não roda: ~1,2 ms de GPU (`shd.*` sumiram
+do GPU profile) + submissão economizados por frame nessa configuração.
+
+**Validação pós-rejeição (binário novo, cena original `city_usercfg_taa1.blend`):**
+- Paridade byte a byte com o pipeline commitado (braço force r2 = prepass + EQUAL +
+  denoise off): 5/5 screenshots idênticos, still e rottrans.
+- `pass_groups` de volta a 5.015 prepass + 5.019 gbuffer (TAA 1 e TAA 64).
+- Smoke (5 warm + 15 medidos, 1280×720, 2 reps): TAA 1 p50 34,6/34,7 ms (vs 36,4 ms
+  de §7.8, −1,7 ms do denoise removido); TAA 64 p50 36,5/35,6 ms (vs 35,8 ms, sem
+  regressão).
+- Diferença residual vs binário commitado com denoise on (r1): still ≤ 3 LSB sem
+  pixels ≥ 4; rottrans mean 0,6 (o a-trous filtrava radiância lisa — sem sinal).
+
+**Decisão:** Fase 3b (2/3) **rejeitada**; fix do denoise **adotado**. Próximo alvo
+de engine para cenas com milhares de materiais continua sendo o (3/3): batching/
+instancing de display arrays com mesmo shader+textura (§7.6).
+
+## 7.10 Fase 3b (3/3) — Merge de prepass por faixas contíguas de materiais (2026-12-16)
+
+Objetivo: reduzir a submissão de draws do prepass sem pular o pass (§7.9) e sem alterar o
+gbuffer. Para materiais opacos "plain" (deferred, sem transparência, sem refração de tela,
+sem raycast, sem displacement real e não volume-only), o próprio EEVEE já substitui o shader
+do prepass pelo shader default de superfície (`eevee_shader.cc:1571`), que escreve apenas
+normal, object_id e velocity (`eevee_surf_depth.bsl.hh`). Logo, todos esses materiais podem
+ser desenhados no mesmo sub-pass de prepass.
+
+**Diagnóstico da primeira tentativa (interrompida em 15/dez):** um gate "tudo ou nada" por
+objeto não reduziu nenhum draw (10.034). O log `BGE_PREPASS_MERGE_DEBUG=1` mostrou duas
+causas: (1) `VelocityModule::object_has_velocity()` retorna `true` incondicionalmente no
+código atual, então todos os objetos usam o bucket `Moving`; (2) cada distrito tem ~8–12% dos
+slots com `Transparent BSDF`/refração (vidros), o que reprovava o objeto inteiro. Além disso,
+`DrawMultiBuf::append_draw` agrupa por `(sub_pass, batch)`, então reutilizar o mesmo sub-pass
+com batches por material não reduz `group_count_`.
+
+**Solução implementada:**
+- Classificador por slot em `SyncModule::sync_mesh` (`eevee_sync.cc`), agrupando slots
+  consecutivos elegíveis com o mesmo backface culling em faixas `[first_mat, last_mat]`.
+- Novo cache `DRW_mesh_batch_cache_get_surface_material_range` (`draw_cache_impl_mesh.cc`):
+  cria um `Batch` com sub-range do IBO combinado (`GPU_indexbuf_create_subrange`) compartilhando
+  os mesmos VBOs, invalidado junto com o `MeshBatchCache`. Na cena da cidade, 5.017 slots
+  elegíveis viram **341 faixas** (4.426 slots mesclados).
+- Buckets `Merged` em `DeferredLayer` para os dois modos: `MAT_PIPE_PREPASS_DEFERRED` e
+  `MAT_PIPE_PREPASS_DEFERRED_VELOCITY`, usando o shader default de superfície.
+- Gate de A/B: `BGE_PREPASS_MERGE=0` desliga o merge (ligado por padrão).
+
+**Resultados A/B (mesma sessão, `city_usercfg_taa1_bench.blend`, 1280×720, 60 warm-up +
+180 frames, `BGE_GPU_PROFILE=1`):**
+
+| Métrica | Sem merge (`BGE_PREPASS_MERGE=0`) | Com merge (padrão) | Ganho |
+|---|---:|---:|---:|
+| Draw groups `prepass` (mediana) | 5.015 | **907** | **−82%** |
+| Draw groups totais (mediana) | 10.034 | **5.926** | −41% |
+| Frame GPU p50 (still / rottrans) | 36,14 / 36,95 ms | **30,28 / 29,05 ms** | **−6,8 ms (~18%)** |
+| `render_graph_record` (média) | 5,19–5,50 ms | 4,34–4,57 ms | −0,9 ms |
+| Regressão TAA 64 (`gpu_total` p50) | 49,87 ms | **43,17 ms** | −6,7 ms |
+| Regressão atlas 1080p (22 mat, `city_atlas_low`) | ~15,5–16,7 ms (frames renderizados) | ~16,7 ms (sem regressão; wall 5,68 s → 5,37 s) | neutro |
+
+**Paridade visual:**
+- Câmera parada (`run_bench.py` `still`): f0060 **byte-idêntico**; f0150 **≤ 1 LSB** (diff
+  médio 0,0055, zero pixels ≥ 4).
+- Câmera em movimento (`rottrans`): posições de câmera idênticas nos logs; o diff maior em
+  f0150 (média 3,18) é apenas deslocamento de 1 frame na captura assíncrona do backbuffer
+  durante movimento (bordas de prédios/vegetação). Com câmera estabilizada após movimento
+  (`fixed_step_shots.py`, f0130), a diferença cai para média **0,006/255** e apenas **9 pixels
+  ≥ 16 em 921.600** (faíscas isoladas de silhueta por interpolação de profundidade no novo
+  agrupamento de IBO). Sem artefatos de geometria ou materiais incorretos.
+
+**Leitura:** o merge ataca com segurança metade da submissão (prepass) em cenas com milhares
+de materiais opacos, sem mudar a imagem. O gbuffer continua com ~5.019 draws porque cada
+material avalia seu próprio node tree — reforçando que o atlas (22 materiais, §7.4) segue
+sendo a correção estrutural da amostra.
+
+Artefatos: `areatest_tmp/perf_gpu/run_f3b3_parity.sh`, `fixed_step_shots.py`,
+`out/f3b3_v2_{merge,nomerge}/`, `out/f3b3_fixed_{merge,nomerge}/` e `out/reg_taa64_{on,off}/`.
 
 
 
@@ -786,9 +888,17 @@ Leitura:
       3×600 da Fase 4.
 - [x] Fase 3b (2/3): skip de prepass quando nenhum consumidor ativo (RT/TAA/motion blur/
       denoise-com-sombras/AO) — 10.034 → 5.019 draws, p50 36,4 → 28,0 ms na cena 2,9k mat
-      com TAA 1; sem regressão com TAA 64 (§7.8). Falta: paridade visual do skip (A/B de
-      screenshots), relaxar o gate de TAA (film não reprojeta no player) e batching de
-      display arrays (3/3). Atlas (22 mat) segue como correção estrutural da amostra.
+      com TAA 1; sem regressão com TAA 64 (§7.8). **REJEITADA em 2026-12-15 (§7.9):** o A/B
+      de paridade visual mostrou que o gbuffer e o forward opaco usam `DRW_STATE_DEPTH_EQUAL`
+      contra a profundidade do prepass — sem ele a geometria some. Gate e skip removidos;
+      fix adotado: denoise de sombras não roda mais com sombras off (−1,7 ms p50, paridade
+      byte a byte com o pipeline commitado).
+- [x] Fase 3b (3/3): merge de prepass por faixas contíguas de materiais opacos "plain"
+      (2026-12-16, §7.10): 5.017 slots elegíveis em 341 faixas; draws de prepass 5.015 → 907
+      (−82%), total 10.034 → 5.926, GPU p50 −6,8 ms (~18%) na cena 2,9k mat com TAA 1 e
+      −6,7 ms com TAA 64; paridade visual validada (cena parada byte-idêntica / ≤1 LSB).
+      `BGE_PREPASS_MERGE=0` desliga. O gbuffer continua por material; atlas (22 mat) segue
+      como correção estrutural da amostra.
 - [ ] Validar com 3 repetiÃ§Ãµes formais de 600 frames em 1080p e atualizar
       `docs/RESULTADOS_PERFORMANCE_GPU.md` (checkpoint parcial jÃ¡ registrado).
 
@@ -848,7 +958,9 @@ Arquivos alterados (build Release de `blenderplayer` validado; `BLI_test` valida
 | `source/blender/draw/intern/draw_command.cc` | `DrawMultiBuf::submit` reporta `group_count_` ao slot de pass corrente (2026-12-14). |
 | `source/blender/draw/intern/draw_context.cc` | Emite `pass_groups` no JSON do `cpu_frame` (2026-12-14). |
 | `source/blender/draw/engines/eevee/eevee_pipeline.cc` e módulos `eevee_*` | Labels de pass nos submits do caminho de render (prepass, fwd.*, df.*, film, shadow, volume, hiz, ao, light, velocity, rt.fast_gi) (2026-12-14). |
-| `source/blender/draw/engines/eevee/eevee_pipeline.{hh,cc}` | `DeferredLayer::prepass_required()`: skip do prepass quando nenhum consumidor está ativo; stencil clear migrado para o gbuffer fb; `clear_aovs_ps_` preservado (2026-12-15). |
+| `source/blender/draw/engines/eevee/eevee_pipeline.{hh,cc}` | `DeferredLayer::prepass_required()`: skip do prepass quando nenhum consumidor está ativo; stencil clear migrado para o gbuffer fb; `clear_aovs_ps_` preservado (2026-12-15). **Rejeitado e removido em 2026-12-15 (§7.9).** Em 2026-12-16 (§7.10): buckets `Merged` de prepass por classe de cull e movimento (`merged_prepass_sub_get`). |
+| `source/blender/draw/engines/eevee/eevee_sync.{hh,cc}` | `sync_common_passes` aceita `skip_prepass`; `sync_mesh` classifica slots opacos "plain" e submete faixas contíguas mescladas ao prepass da camada opaca (2026-12-16). |
+| `source/blender/draw/intern/draw_cache_extract.hh`, `draw_cache_impl.{hh,cpp}`, `draw_cache.{hh,cc}` | Cache de `Batch` para faixas contíguas de materiais (`MergedMaterialRange`), criados como sub-ranges do IBO combinado compartilhando os VBOs da malha (2026-12-16). |
 | `source/blender/draw/engines/eevee/eevee_{motion_blur,ambient_occlusion,shadow}.hh` | Acessores públicos `enabled()` / `render_pass_enabled()` usados pelo gate do skip (2026-12-15). |
 
 EvidÃªncia desta rodada:
