@@ -178,6 +178,17 @@ class Prepass {
                      bool has_motion,
                      bool hide_from_raycast);
 
+  /* UPBGE Fase 3b (3/3): acesso ao sub do bucket [hide][double_sided][moving][write_id] sem
+   * criar um sub por material. Usado pelo merge de prepass por objeto, que adiciona um único
+   * leaf "Merged" com o shader default (ver docs/PLANO_PERFORMANCE_CITY_SAMPLE.md §7.10). */
+  PassMain::Sub *bucket_sub_get(bool hide_from_raycast,
+                                bool double_sided,
+                                bool moving,
+                                bool write_id)
+  {
+    return subs_[hide_from_raycast][double_sided][moving][write_id];
+  }
+
   void end_sync();
 
   void render(View &view,
@@ -394,6 +405,11 @@ class DeferredLayer : DeferredLayerBase {
                                            Texture("shadow_atrous_scratch_b")};
   /* Index of the history texture to read (reproject from) this frame. */
   int shadow_history_index_ = 0;
+  /* UPBGE Fase 3b (3/3): leafs "Merged" do prepass, um por classe de cull e movimento.
+   * Recebem draws combinados de faixas contíguas de materiais opacos "plain" (mesmo shader
+   * default de prepass). Resetados em begin_sync. */
+  PassMain::Sub *merged_prepass_subs_[2 /*double sided*/][2 /*moving*/] = {
+      {nullptr, nullptr}, {nullptr, nullptr}};
   /* True if the read history contains data from the previous frame. */
   bool shadow_history_valid_ = false;
   /* Fullscreen dispatch size for the denoise passes. Updated at render time. */
@@ -448,18 +464,19 @@ class DeferredLayer : DeferredLayerBase {
   void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
 
   /**
-   * Whether the geometry prepass is needed this frame. It can be skipped (halving the
-   * per-frame draw submission for heavy scenes) only when nothing consumes its outputs:
-   * raytracing depth/normals, motion vectors (film TAA reprojection, motion blur, shadow
-   * denoise temporal reprojection) and the prepass normal buffer (ambient occlusion).
+   * UPBGE Fase 3b (REJEITADA, ver docs/PLANO_PERFORMANCE_CITY_SAMPLE.md §7.9): o prepass
+   * não é opcional. O gbuffer e o forward opaco usam DRW_STATE_DEPTH_EQUAL contra a
+   * profundidade escrita aqui; sem ele a geometria some da imagem.
    */
-  bool prepass_required() const;
-
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
                              GPUMaterial *gpumat,
                              bool has_motion,
                              bool hide_from_raycast);
   PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+
+  /* UPBGE Fase 3b (3/3): sub compartilhado do prepass para draws mergeados por faixa de
+   * materiais opacos "plain" dentro de um objeto. */
+  PassMain::Sub *merged_prepass_sub_get(bool double_sided, bool has_motion);
 
   bool is_empty() const
   {
@@ -515,6 +532,14 @@ class DeferredPipeline {
                              bool has_motion,
                              bool hide_from_raycast);
   PassMain::Sub *material_add(blender::Material *blender_mat, GPUMaterial *gpumat);
+
+  /* UPBGE Fase 3b (3/3): sub do prepass da camada opaca para draws mergeados por faixa.
+   * Materiais com MA_BL_SS_REFRACTION são excluídos do merge e continuam indo para a
+   * refraction layer pelo caminho por material. */
+  PassMain::Sub *merged_prepass_sub_get(bool double_sided, bool has_motion)
+  {
+    return opaque_layer_.merged_prepass_sub_get(double_sided, has_motion);
+  }
 
   void render(View &main_view,
               View &render_view,

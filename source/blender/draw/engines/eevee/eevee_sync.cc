@@ -87,11 +87,14 @@ static inline void geometry_volume_call(PassMain::Sub *pass,
  * \{ */
 
 void SyncModule::sync_common_passes(const Material &material,
-                                    FunctionRef<void(const MaterialPass &)> sync_cb)
+                                    FunctionRef<void(const MaterialPass &)> sync_cb,
+                                    bool skip_prepass)
 {
   sync_cb(material.shadow);
   sync_cb(material.shading);
-  sync_cb(material.prepass);
+  if (!skip_prepass) {
+    sync_cb(material.prepass);
+  }
 
   sync_cb(material.capture);
   sync_cb(material.lightprobe_sphere_prepass);
@@ -222,6 +225,66 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
 /** \name Mesh
  * \{ */
 
+/* UPBGE Fase 3b (3/3): merge de prepass por faixas contíguas de materiais opacos (ver
+ * docs/PLANO_PERFORMANCE_CITY_SAMPLE.md §7.10). O prepass deferred não avalia o node tree
+ * para materiais opacos "plain" (sem transparência, sem displacement real, sem raycast, sem
+ * refração de tela, sem volume-only, pipeline deferred): todos usam o mesmo shader default
+ * de prepass. Slots consecutivos qualificados (e com o mesmo cull) são desenhados num único
+ * call usando um sub-range do IBO combinado da malha. O gate BGE_PREPASS_MERGE=0 desliga o
+ * merge para A/B. */
+static bool bge_merged_prepass_enabled()
+{
+  static const bool enabled = []() {
+    const char *env = getenv("BGE_PREPASS_MERGE");
+    return env == nullptr || (env[0] != '0' && env[0] != 'f' && env[0] != 'F');
+  }();
+  return enabled;
+}
+
+static bool bge_prepass_merge_debug()
+{
+  static const bool debug = []() {
+    const char *env = getenv("BGE_PREPASS_MERGE_DEBUG");
+    return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
+  }();
+  return debug;
+}
+
+static bool bge_prepass_slot_mergeable(const Material &material,
+                                       GPUMaterial *slot_gpumat,
+                                       bool &r_cull_back)
+{
+  if (!material.has_surface && material.has_volume) {
+    return false;
+  }
+  if (material.prepass.sub_pass == nullptr || material.is_alpha_blend_transparent) {
+    return false;
+  }
+  GPUMaterial *gpumat = material.prepass.gpumat;
+  blender::Material *blmat = GPU_material_get_material(slot_gpumat);
+  if (blmat == nullptr || blmat->surface_render_method == MA_SURFACE_METHOD_FORWARD) {
+    return false;
+  }
+  if (GPU_material_flag_get(slot_gpumat, GPU_MATFLAG_TRANSPARENT) ||
+      GPU_material_flag_get(slot_gpumat, GPU_MATFLAG_RAYCAST) ||
+      GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT) ||
+      GPU_material_flag_get(gpumat, GPU_MATFLAG_RAYCAST))
+  {
+    return false;
+  }
+  if (blmat->blend_flag & MA_BL_SS_REFRACTION) {
+    return false;
+  }
+  if ((GPU_material_has_displacement_output(slot_gpumat) ||
+       GPU_material_has_displacement_output(gpumat)) &&
+      blmat->displacement_method != MA_DISPLACEMENT_BUMP)
+  {
+    return false;
+  }
+  r_cull_back = (blmat->blend_flag & MA_BL_CULL_BACKFACE) != 0;
+  return true;
+}
+
 void SyncModule::sync_mesh(const ObjectRef &ob_ref)
 {
   if (!inst_.use_surfaces) {
@@ -245,6 +308,69 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
       ob_handle.object, material_array.gpu_materials);
   if (mat_geom.is_empty()) {
     return;
+  }
+
+  const int mat_len = int(material_array.gpu_materials.size());
+  Vector<uint8_t, 64> slot_state(mat_len, 0);
+  Vector<bool, 64> slot_cull(mat_len, false);
+  struct MergedRun {
+    int first = -1;
+    int last = -1;
+    bool double_sided = false;
+  };
+  Vector<MergedRun, 16> runs;
+
+  const bool merge_allowed = bge_merged_prepass_enabled() &&
+                             (ob_handle.object->visibility_flag &
+                              (OB_HIDE_RAYCAST | OB_HIDE_CAMERA)) == 0;
+  if (merge_allowed) {
+    MergedRun current;
+    auto close_run = [&]() {
+      if (current.first >= 0) {
+        runs.append(current);
+        current.first = -1;
+      }
+    };
+    for (const int i : material_array.gpu_materials.index_range()) {
+      if (mat_geom[i] == nullptr) {
+        continue;
+      }
+      bool cull_back = false;
+      const bool ok = bge_prepass_slot_mergeable(
+          material_array.materials[i], material_array.gpu_materials[i], cull_back);
+      slot_state[i] = ok ? 1 : 2;
+      if (!ok) {
+        close_run();
+        continue;
+      }
+      slot_cull[i] = cull_back;
+      const bool double_sided = !cull_back;
+      if (current.first < 0) {
+        current = {i, i, double_sided};
+      }
+      else if (current.double_sided != double_sided) {
+        close_run();
+        current = {i, i, double_sided};
+      }
+      else {
+        current.last = i;
+      }
+    }
+    close_run();
+  }
+
+  if (bge_prepass_merge_debug()) {
+    int merged_slots = 0;
+    for (const uint8_t state : slot_state) {
+      merged_slots += (state == 1);
+    }
+    fprintf(stderr,
+            "[prepass_merge] ob=%s motion=%d slots=%d merged_slots=%d runs=%d\n",
+            ob_handle.object->id.name,
+            int(has_motion),
+            mat_len,
+            merged_slots,
+            int(runs.size()));
   }
 
   Vector<Material *, 8> synced_materials;
@@ -277,11 +403,26 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
 
     sync_common_passes(material, [&](const MaterialPass &pass) {
       geometry_call(pass.sub_pass, geom, ob_handle.res_handle);
-    });
+    }, slot_state[i] == 1);
 
     sync_alpha_blended_passes(ob_handle, material, [&](const MaterialPass &pass, int instance) {
       geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
     });
+  }
+
+  for (const MergedRun &run : runs) {
+    draw::Batch *geom = nullptr;
+    if (run.first == 0 && run.last == mat_len - 1) {
+      geom = DRW_cache_object_surface_get(ob_handle.object);
+    }
+    else {
+      geom = DRW_cache_object_surface_material_range_get(ob_handle.object, run.first, run.last);
+    }
+    if (geom != nullptr) {
+      PassMain::Sub *merged_sub = inst_.pipelines.deferred.merged_prepass_sub_get(
+          run.double_sided, has_motion);
+      geometry_call(merged_sub, geom, ob_handle.res_handle);
+    }
   }
 
   sync_common(ob_handle, synced_materials.as_span(), material_array.gpu_materials);

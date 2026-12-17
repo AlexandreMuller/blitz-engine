@@ -148,6 +148,17 @@ Batch *DRW_cache_object_surface_get(Object *ob)
   }
 }
 
+Batch *DRW_cache_object_surface_material_range_get(Object *ob, int first_mat, int last_mat)
+{
+  switch (ob->type) {
+    case OB_MESH:
+      return DRW_mesh_batch_cache_get_surface_material_range(
+          DRW_object_get_data_for_drawing<Mesh>(*ob), first_mat, last_mat);
+    default:
+      return nullptr;
+  }
+}
+
 gpu::BottomLevelAS *DRW_cache_object_surface_blas_get(Object *ob)
 {
   switch (ob->type) {
