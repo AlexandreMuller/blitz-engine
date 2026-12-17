@@ -601,3 +601,75 @@ remover colecoes-fonte e recomprimir texturas continuam pendentes.
 
 **Proximo passo:** decidir/implementar Fase 2 (atlas para < 100 materiais) ou Fase 3
 (cache de shader por assinatura + lazy init + batching) para 60 fps.
+
+## Checkpoint City Sample - Rejeicao do skip de prepass (Fase 3b) [2026-12-15]
+
+**Contexto:** a Fase 3b (2/3) do plano City Sample (`docs/PLANO_PERFORMANCE_CITY_SAMPLE.md`
+§7.8) adicionou um gate que pulava o geometry prepass do EEVEE Next quando nenhum
+consumidor de suas saidas estava ativo, reduzindo a submissao de draws pela metade
+(10.034 -> 5.019) e o frame p50 de 36,4 para 28,0 ms na cena de 2,9k materiais.
+
+**Resultado do A/B de paridade visual (pendente de §7.8): DIVERGENTE — skip rejeitado.**
+O gbuffer deferred e o forward opaco reconstróem a profundidade da cena com
+`DRW_STATE_DEPTH_EQUAL` contra a saida do prepass; sem ele, toda a geometria opaca
+falha no depth test e some da imagem (os ganhos medidos eram de um pipeline que
+descartava metade dos draws). Uma tentativa de tornar o gbuffer autonomo
+(`DEPTH_LESS_EQUAL` + `WRITE_DEPTH`) regrediu o caminho normal (rejeicao de fragmentos
+por diferencas de rasterizacao), então a mudanca estrutural correta e maior do que o
+gate. Detalhes e evidencias nas 3 rodadas A/B: `docs/PLANO_PERFORMANCE_CITY_SAMPLE.md` §7.9
+(artefatos em `areatest_tmp/perf_gpu/out/out/ab_prepass{,_r2,_r3}/` e `pos_reject/`).
+
+**Subproduto adotado:** `denoise_synced_ = use_shadow_denoise_ && inst_.shadows.enabled()`
+(`eevee_pipeline.cc`). O denoise de sombras (temporal + 4x a-trous) lia `depth_tx` e
+`vector_tx` mesmo com sombras desligadas; agora nao roda nessa configuracao
+(~1,2 ms de GPU + submissao economizados por frame). Com sombras ligadas o comportamento
+e identico ao commitado.
+
+**Validacao pos-rejeicao (mesmo binario novo, cena `city_usercfg_taa1.blend`):**
+
+| Config | §7.8 (binario commitado) | Pos-rejeicao (2 reps) | Leitura |
+|---|---:|---:|---|
+| TAA 1, p50 | 36,4 ms | 34,6 / 34,7 ms | −1,7 ms (denoise removido); sem regressao |
+| TAA 64, p50 | 35,8 ms | 36,5 / 35,6 ms | sem regressao |
+
+- Paridade byte a byte com o pipeline commitado em 5/5 screenshots (still + rottrans,
+  referencia: braço force do A/B r2, pipeline identico).
+- `pass_groups` de volta a 5.015 (prepass) + 5.019 (df.gbuffer) em TAA 1 e TAA 64.
+- Diferenca residual vs commitado com denoise on: still ≤ 3 LSB, zero pixels ≥ 4;
+  rottrans mean 0,6 (filtro a-trous sobre radiancia lisa, sem sinal com sombras off).
+
+**Decisao:** skip de prepass rejeitado (removido do codigo); fix do denoise adotado.
+Próximo alvo de engine para milhares de materiais: batching/instancing de display
+arrays (Fase 3b 3/3). Correção estrutural da amostra continua sendo o atlas (Fase 2).
+
+
+## Checkpoint City Sample - Merge de prepass por faixas (Fase 3b 3/3) [2026-12-16]
+
+**Implementacao:** em vez de pular o prepass (rejeitado em 15/dez, §7.9 do plano City Sample),
+o `SyncModule::sync_mesh` agora agrupa slots consecutivos de materiais opacos "plain"
+(deferred, sem transparencia, refração de tela, raycast ou displacement real) em faixas
+contiguas `[first_mat, last_mat]` com o mesmo cull. Cada faixa usa um `Batch` com sub-range
+do IBO combinado da malha (`DRW_mesh_batch_cache_get_surface_material_range`), compartilhando
+os VBOs originais, desenhado com o shader default de prepass em buckets `Merged` estatico e
+com velocity. Na cena de 2,9k materiais, 4.426 slots elegiveis sao combinados em 341 faixas.
+Toggle de A/B: `BGE_PREPASS_MERGE=0` (merge ligado por padrao).
+
+**Resultados A/B (mesma sessao, `city_usercfg_taa1_bench.blend`, 1280x720, 60 warm-up +
+180 frames):**
+
+| Metrica | Sem merge | Com merge | Ganho |
+|---|---:|---:|---:|
+| Draw groups prepass (mediana) | 5.015 | 907 | −82% |
+| Draw groups totais (mediana) | 10.034 | 5.926 | −41% |
+| Frame GPU p50 (still / rottrans, TAA 1) | 36,14 / 36,95 ms | 30,28 / 29,05 ms | −6,8 ms (~18%) |
+| Frame GPU p50 (TAA 64) | 49,87 ms | 43,17 ms | −6,7 ms |
+| Cena atlas 1080p (22 mat, `city_atlas_low`) | ~15,5–16,7 ms | ~16,7 ms (wall 5,68s -> 5,37s) | sem regressao |
+
+**Paridade visual:** cena parada byte-identica em f0060 e ≤ 1 LSB em f0150; em movimento,
+posicoes de camera identicas e residual apenas de captura assincrona do backbuffer. Com
+camera estabilizada apos movimento (`fixed_step_shots.py`), diff medio 0,006/255 e 9 pixels
+≥ 16 em 921.600 (silhuetas subpixel de folhagem). Detalhes e artefatos em
+`docs/PLANO_PERFORMANCE_CITY_SAMPLE.md` §7.10.
+
+**Decisao:** Fase 3b (3/3) adotada. O gbuffer permanece com ~5.019 draws por frame (um por
+material avaliado), mantendo o atlas (22 materiais, Fase 2) como correcao estrutural da amostra.
