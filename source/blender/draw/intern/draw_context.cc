@@ -4146,9 +4146,9 @@ void DRW_game_gpu_profile_end_frame()
   fprintf(out,
           ",\"scene_counts\":{\"kx_objects\":%lld,\"objects_iter\":%lld,"
           "\"objects_populated\":%lld,\"camera_passes\":%d,\"samples_per_frame\":%d}",
-          (long long)cur.n_kx_objects,
-          (long long)cur.n_objects_iter,
-          (long long)cur.n_objects_populated,
+          (long long)(cur.n_kx_objects - writer.snapshot.n_kx_objects),
+          (long long)(cur.n_objects_iter - writer.snapshot.n_objects_iter),
+          (long long)(cur.n_objects_populated - writer.snapshot.n_objects_populated),
           cur.camera_passes,
           cur.samples_per_frame);
   fprintf(out,
