@@ -86,6 +86,10 @@ struct ShadingData {
   /** Fragment front_facing value or true for other stages. */
   bool front_facing;
 
+  /* Time offsets used only by animated ocean displacement motion vectors. */
+  float ocean_time_offset;
+  float ocean_time_delta;
+
   LightAccumulation light_accum;
 
   packed_float3 emission;
@@ -224,6 +228,172 @@ struct KernelGlobals {
     return {};
   }
 };
+
+#include "eevee_ocean_lib.bsl.hh"
+
+void node_ocean_waves_impl(KernelGlobals &kg,
+                      ShadingData &sd,
+                      float3 position,
+                      float time,
+                      float time_delta,
+                      float amplitude,
+                      float wavelength,
+                      float speed,
+                      float steepness,
+                      float direction,
+                      float detail,
+                      float fade_start,
+                      float fade_end,
+                      float3 spectral_displacement,
+                      float3 spectral_displacement_previous,
+                      float3 spectral_displacement_next,
+                      float3 spectral_normal,
+                      float spectral_foam,
+                      float spectral_blend,
+                      float3 &displacement,
+                      float3 &normal,
+                      float &foam,
+                      float &time_out)
+{
+  /* The vertex pass uses these fields to evaluate previous/next animated displacement. */
+  sd.ocean_time_delta = max(0.0f, time_delta);
+  float ocean_time = time + sd.ocean_time_offset;
+  float3 procedural_displacement = float3(0.0f);
+  float2 gradient = float2(0.0f);
+  float folding = 0.0f;
+
+  /* Keep this table in sync with runtime/ocean_component.py. */
+  ocean_gerstner_add(position.xy, ocean_time, direction, amplitude, wavelength, speed,
+                     steepness, procedural_displacement, gradient, folding);
+  ocean_gerstner_add(position.xy, ocean_time, direction + 0.85f, amplitude * 0.55f,
+                     wavelength * 0.53f, speed * 1.17f, steepness * 0.55f,
+                     procedural_displacement, gradient, folding);
+  ocean_gerstner_add(position.xy, ocean_time, direction - 0.55f, amplitude * 0.32f,
+                     wavelength * 0.31f, speed * 0.83f, steepness * 0.32f,
+                     procedural_displacement, gradient, folding);
+  ocean_gerstner_add(position.xy, ocean_time, direction + 1.75f, amplitude * 0.18f,
+                     wavelength * 0.17f, speed * 1.41f, steepness * 0.18f,
+                     procedural_displacement, gradient, folding);
+
+  const ViewMatrices view = kg.view.get(0);
+  float view_distance = distance(view.position(), position);
+  float geometric_fade = 1.0f - smoothstep(fade_start, max(fade_start + 0.001f, fade_end),
+                                           view_distance);
+  procedural_displacement *= geometric_fade;
+
+  float blend = saturate(spectral_blend);
+  if (sd.ocean_time_offset < 0.0f) {
+    spectral_displacement = spectral_displacement_previous;
+  }
+  else if (sd.ocean_time_offset > 0.0f) {
+    spectral_displacement = spectral_displacement_next;
+  }
+  displacement = mix(procedural_displacement, spectral_displacement * geometric_fade, blend);
+  float3 procedural_normal = normalize(float3(-gradient, 1.0f));
+  normal = normalize(mix(procedural_normal, spectral_normal, blend));
+
+  /* Capillary ripples: analytic sine gradients, continuous everywhere (no grid plateaus). */
+  float2 capillary_gradient = float2(0.0f);
+  {
+    float cap_amp = amplitude * 0.05f * max(0.0f, detail) * geometric_fade;
+    float k0 = 6.28318530718f / max(0.05f, wavelength * 0.075f);
+    float k1 = 6.28318530718f / max(0.05f, wavelength * 0.043f);
+    float k2 = 6.28318530718f / max(0.05f, wavelength * 0.027f);
+    float k3 = 6.28318530718f / max(0.05f, wavelength * 0.019f);
+    float2 d0 = float2(cos(direction + 1.1f), sin(direction + 1.1f));
+    float2 d1 = float2(cos(direction - 0.7f), sin(direction - 0.7f));
+    float2 d2 = float2(cos(direction + 2.4f), sin(direction + 2.4f));
+    float2 d3 = float2(cos(direction - 1.9f), sin(direction - 1.9f));
+    capillary_gradient += d0 * (cap_amp * k0 * cos(k0 * (dot(d0, position.xy) - sqrt(9.81f / k0) * speed * ocean_time)));
+    capillary_gradient += d1 * (cap_amp * 0.8f * k1 * cos(k1 * (dot(d1, position.xy) - sqrt(9.81f / k1) * speed * ocean_time)));
+    capillary_gradient += d2 * (cap_amp * 0.6f * k2 * cos(k2 * (dot(d2, position.xy) - sqrt(9.81f / k2) * speed * ocean_time)));
+    capillary_gradient += d3 * (cap_amp * 0.45f * k3 * cos(k3 * (dot(d3, position.xy) - sqrt(9.81f / k3) * speed * ocean_time)));
+  }
+  normal = normalize(normal + float3(-capillary_gradient * 0.35f, 0.0f));
+
+  float procedural_foam = smoothstep(0.50f, 0.90f, folding) * saturate(steepness);
+  foam = mix(procedural_foam, saturate(spectral_foam), blend);
+  time_out = ocean_time;
+}
+
+void node_ocean_surface_impl(KernelGlobals &kg,
+                        ShadingData &sd,
+                        float3 position,
+                        float3 normal,
+                        float4 shallow_color,
+                        float4 deep_color,
+                        float3 absorption,
+                        float depth_scale,
+                        float refraction,
+                        float shore_foam_depth,
+                        float crest_foam,
+                        float foam_coverage,
+                        float foam_decay,
+                        float time,
+                        float4 &color,
+                        float &depth_out,
+                        float &foam_out)
+{
+  float3 body_color = deep_color.rgb;
+  float water_depth = 10000.0f;
+  float foam = 0.0f;
+
+  if (kg.pipe.use_forward_lighting && kg.pipe.use_transparency) [[static_branch]] {
+    const ViewMatrices view = kg.view.get(0);
+    int2 texel = int2(sd.frag_co.xy);
+    float2 extent = float2(textureSize(kg.previous_layer_hiz.hiz_prev_tx, 0));
+    float2 screen_uv = (sd.frag_co.xy) / extent;
+    float raw_depth = texelFetch(kg.previous_layer_hiz.hiz_prev_tx, texel, 0).r;
+
+    if (raw_depth < 1.0f) {
+      float3 floor_position = view.point_screen_to_world(float3(screen_uv, raw_depth));
+      water_depth = max(0.0f, position.z - floor_position.z);
+    }
+
+    float3 V = normalize(view.position() - position);
+    float optical_depth = water_depth / max(0.15f, abs(V.z));
+    float scaled_depth = optical_depth * max(0.0f, depth_scale);
+    float3 transmittance = exp(-max(float3(0.0f), absorption) * scaled_depth);
+    float shallow_factor = exp(-scaled_depth);
+    body_color = mix(deep_color.rgb, shallow_color.rgb, shallow_factor);
+
+    float2 screen_normal = view.normal_world_to_view(normal).xy;
+    float2 refraction_offset = screen_normal * refraction * 0.08f *
+                               saturate(water_depth * 0.25f);
+    float2 refracted_uv = clamp(screen_uv + refraction_offset, float2(0.001f), float2(0.999f));
+    float refracted_depth = textureLod(kg.previous_layer_hiz.hiz_prev_tx, refracted_uv, 0.0f).r;
+    if (refracted_depth >= 1.0f) {
+      refracted_uv = screen_uv;
+    }
+    else {
+      float3 refracted_floor = view.point_screen_to_world(float3(refracted_uv, refracted_depth));
+      if (refracted_floor.z > position.z) {
+        refracted_uv = screen_uv;
+      }
+    }
+    float3 behind = textureLod(kg.previous_layer_radiance.previous_layer_radiance_tx,
+                               refracted_uv, 0.0f).rgb;
+    body_color += behind * transmittance;
+
+    float breakup_coarse = ocean_fbm(position.xy * 0.35f +
+                                     float2(time * 0.05f, -time * 0.04f));
+    float breakup_fine = ocean_fbm(position.xy * 1.4f +
+                                   float2(time * 0.12f, -time * 0.09f));
+    float foam_range = max(0.001f, shore_foam_depth);
+    float shore = 1.0f - smoothstep(0.0f, foam_range,
+                                    water_depth + (breakup_coarse - 0.5f) * 0.8f * foam_range);
+    shore = pow(shore, 1.35f);
+    float crest_layer = saturate(crest_foam * (0.55f + 0.9f * foam_decay));
+    /* Smooth union (no hard max() seams between shore and crest masks). */
+    float union_foam = 1.0f - (1.0f - shore) * (1.0f - crest_layer);
+    float texture_mask = mix(0.45f, 1.15f, 0.6f * breakup_coarse + 0.4f * breakup_fine);
+    foam = saturate(union_foam * foam_coverage * texture_mask);
+  }
+
+  color = float4(mix(body_color, float3(0.92f, 0.97f, 1.0f), foam), 1.0f);
+  depth_out = water_depth;
+  foam_out = foam;
+}
 
 void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_rand)
 {

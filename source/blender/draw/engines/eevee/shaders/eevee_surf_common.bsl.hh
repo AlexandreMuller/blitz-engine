@@ -145,6 +145,8 @@ void init_globals_pointcloud(const VertOutPointcloud &ptcloud_interp, ShadingDat
   sd.barycentric_dists = float3(0.0f);
   sd.thickness = Thickness::zero();
   sd.resource_id_raw = interp.resource_id_raw;
+  sd.ocean_time_offset = 0.0f;
+  sd.ocean_time_delta = 1.0f / 60.0f;
 
   sd.N = (front_face) ? sd.N : -sd.N;
   sd.Ni = (front_face) ? sd.Ni : -sd.Ni;

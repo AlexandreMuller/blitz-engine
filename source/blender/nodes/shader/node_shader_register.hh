@@ -125,5 +125,7 @@ void register_node_type_sh_wireframe();
 
 /* UPBGE */
 void register_node_type_sh_sprites_animation();
+void register_node_type_sh_ocean_waves();
+void register_node_type_sh_ocean_surface();
 
 }  // namespace blender

@@ -482,6 +482,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_nodetree_lib.bsl.hh
   engines/eevee/shaders/eevee_nodetree_type.bsl.hh
   engines/eevee/shaders/eevee_nodetree_vert_lib.bsl.hh
+  engines/eevee/shaders/eevee_ocean_lib.bsl.hh
   engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
   engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
   engines/eevee/shaders/eevee_pipeline.bsl.hh

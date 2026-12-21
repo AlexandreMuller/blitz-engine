@@ -259,6 +259,16 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
     return mat;
   }
 
+  /* Ocean displacement is animated by shader time even when the object itself is static. */
+  if (blender_mat != nullptr && blender_mat->nodetree != nullptr) {
+    for (bNode &node : blender_mat->nodetree->nodes) {
+      if (node.type_legacy == SH_NODE_OCEAN_WAVES) {
+        has_motion = true;
+        break;
+      }
+    }
+  }
+
   const bool use_forward_pipeline = (blender_mat->surface_render_method ==
                                      MA_SURFACE_METHOD_FORWARD);
   eMaterialPipeline surface_pipe, prepass_pipe;

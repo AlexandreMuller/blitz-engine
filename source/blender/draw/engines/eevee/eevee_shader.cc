@@ -1070,8 +1070,10 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     if (pipeline_type != MAT_PIPE_SHADOW || transparent_shadows) {
       use_transparency = true;
     }
-    /* Transparent material do not have any velocity specific pipeline. */
-    if (pipeline_type == MAT_PIPE_PREPASS_FORWARD_VELOCITY) {
+    /* Transparent materials normally reuse the forward prepass. Ocean waves are the exception:
+     * their animated vertex displacement must be evaluated at adjacent times for motion vectors. */
+    if (pipeline_type == MAT_PIPE_PREPASS_FORWARD_VELOCITY &&
+        !GPU_material_flag_get(gpumat, GPU_MATFLAG_OCEAN)) {
       pipeline_type = MAT_PIPE_PREPASS_FORWARD;
     }
   }
@@ -1198,6 +1200,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   bool use_barycentric = GPU_material_flag_get(gpumat, GPU_MATFLAG_BARYCENTRIC) &&
                          geometry_type == MAT_GEOM_MESH;
   info.compilation_constant(gpu::shader::Type::bool_t, "use_barycentric", use_barycentric);
+  info.compilation_constant(gpu::shader::Type::bool_t,
+                            "use_ocean_waves",
+                            GPU_material_flag_get(gpumat, GPU_MATFLAG_OCEAN));
 
   /* Allow to use Reverse-Z on OpenGL. Does nothing in other backend. */
   info.builtins(BuiltinBits::CLIP_CONTROL);

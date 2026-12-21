@@ -126,6 +126,8 @@ void register_shader_nodes()
 
   /* UPBGE */
   register_node_type_sh_sprites_animation();
+  register_node_type_sh_ocean_waves();
+  register_node_type_sh_ocean_surface();
 }
 
 }  // namespace blender

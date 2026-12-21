@@ -488,6 +488,54 @@ void raycast_eval(KernelGlobals & /*kg*/,
 {
 }
 
+/* Infinite Ocean Nodes. */
+
+void node_ocean_waves_impl(KernelGlobals & /*kg*/,
+                           ShadingData & /*sd*/,
+                           float3 /*position*/,
+                           float /*time*/,
+                           float /*time_delta*/,
+                           float /*amplitude*/,
+                           float /*wavelength*/,
+                           float /*speed*/,
+                           float /*steepness*/,
+                           float /*direction*/,
+                           float /*detail*/,
+                           float /*fade_start*/,
+                           float /*fade_end*/,
+                           float3 /*spectral_displacement*/,
+                           float3 /*spectral_displacement_previous*/,
+                           float3 /*spectral_displacement_next*/,
+                           float3 /*spectral_normal*/,
+                           float /*spectral_foam*/,
+                           float /*spectral_blend*/,
+                           float3 & /*displacement*/,
+                           float3 & /*normal*/,
+                           float & /*foam*/,
+                           float & /*time_out*/)
+{
+}
+
+void node_ocean_surface_impl(KernelGlobals & /*kg*/,
+                             ShadingData & /*sd*/,
+                             float3 /*position*/,
+                             float3 /*normal*/,
+                             float4 /*shallow_color*/,
+                             float4 /*deep_color*/,
+                             float3 /*absorption*/,
+                             float /*depth_scale*/,
+                             float /*refraction*/,
+                             float /*shore_foam_depth*/,
+                             float /*crest_foam*/,
+                             float /*foam_coverage*/,
+                             float /*foam_decay*/,
+                             float /*time*/,
+                             float4 & /*color*/,
+                             float & /*depth_out*/,
+                             float & /*foam_out*/)
+{
+}
+
 /* Image Texture Node. */
 
 float texture_lod_bias_get(KernelGlobals & /*kg*/)

@@ -84,7 +84,24 @@ struct GeomMeshVertIn {
 
   attrib_load(MeshVertex{vert_in.pos, to_float3x3(obj.model_inverse), lP_orco});
 
+  float3 base_P = interp.P;
   interp.P += nodetree_displacement_vert(kg, sd);
+  if (pipe.use_velocity && pipe.use_ocean_waves) [[static_branch]] {
+    /* Base motion already contains object transforms and deformation. Evaluate the same ocean
+     * displacement at the adjacent time steps, using the corresponding undeformed world position. */
+    float3 P_prev = base_P + motion.prev;
+    float3 P_next = base_P + motion.next;
+    ShadingData sd_prev = sd;
+    sd_prev.P = P_prev;
+    sd_prev.ocean_time_offset = -sd.ocean_time_delta;
+    float3 displacement_prev = nodetree_displacement_vert(kg, sd_prev);
+    ShadingData sd_next = sd;
+    sd_next.P = P_next;
+    sd_next.ocean_time_offset = sd.ocean_time_delta;
+    float3 displacement_next = nodetree_displacement_vert(kg, sd_next);
+    motion.prev = P_prev + displacement_prev - interp.P;
+    motion.next = P_next + displacement_next - interp.P;
+  }
 
   if (pipe.use_clip_plane) [[static_branch]] {
     clip_interp.clip_distance = dot(clip_srt.clip_plane.plane, float4(interp.P, 1.0f));
