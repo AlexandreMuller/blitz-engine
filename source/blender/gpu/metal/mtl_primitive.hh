@@ -52,6 +52,9 @@ static inline MTLPrimitiveType gpu_prim_type_to_metal(GPUPrimType prim_type)
       return MTLPrimitiveTypeTriangle;
     case GPU_PRIM_TRI_STRIP:
       return MTLPrimitiveTypeTriangleStrip;
+    case GPU_PRIM_PATCHES:
+      BLI_assert_msg(false, "Tessellation is not implemented by the Metal backend");
+      return MTLPrimitiveTypePoint;
     case GPU_PRIM_NONE:
       return MTLPrimitiveTypePoint;
   };

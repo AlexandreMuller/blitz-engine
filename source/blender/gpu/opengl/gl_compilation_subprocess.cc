@@ -41,6 +41,8 @@ namespace gpu {
 class SubprocessShader {
   GLuint comp_ = 0;
   GLuint vert_ = 0;
+  GLuint tess_control_ = 0;
+  GLuint tess_evaluation_ = 0;
   GLuint geom_ = 0;
   GLuint frag_ = 0;
   GLuint program_ = 0;
@@ -49,6 +51,8 @@ class SubprocessShader {
  public:
   SubprocessShader(const char *comp_src,
                    const char *vert_src,
+                   const char *tess_control_src,
+                   const char *tess_evaluation_src,
                    const char *geom_src,
                    const char *frag_src)
   {
@@ -80,6 +84,16 @@ class SubprocessShader {
       return;
     }
 
+    tess_control_ = compile_stage(tess_control_src, GL_TESS_CONTROL_SHADER);
+    if (!status) {
+      return;
+    }
+
+    tess_evaluation_ = compile_stage(tess_evaluation_src, GL_TESS_EVALUATION_SHADER);
+    if (!status) {
+      return;
+    }
+
     geom_ = compile_stage(geom_src, GL_GEOMETRY_SHADER);
     if (!status) {
       return;
@@ -103,6 +117,8 @@ class SubprocessShader {
   {
     glDeleteShader(comp_);
     glDeleteShader(vert_);
+    glDeleteShader(tess_control_);
+    glDeleteShader(tess_evaluation_);
     glDeleteShader(geom_);
     glDeleteShader(frag_);
     glDeleteProgram(program_);
@@ -223,6 +239,8 @@ void GPU_compilation_subprocess_run(const char *subprocess_name)
     const char *next_src = source->sources;
     const char *comp_src = nullptr;
     const char *vert_src = nullptr;
+    const char *tess_control_src = nullptr;
+    const char *tess_evaluation_src = nullptr;
     const char *geom_src = nullptr;
     const char *frag_src = nullptr;
 
@@ -241,6 +259,10 @@ void GPU_compilation_subprocess_run(const char *subprocess_name)
     }
     else {
       vert_src = get_src();
+      if (source->type == ShaderSourceHeader::Type::GRAPHICS_WITH_TESSELLATION) {
+        tess_control_src = get_src();
+        tess_evaluation_src = get_src();
+      }
       if (source->type == ShaderSourceHeader::Type::GRAPHICS_WITH_GEOMETRY_STAGE) {
         geom_src = get_src();
       }
@@ -295,7 +317,8 @@ void GPU_compilation_subprocess_run(const char *subprocess_name)
       }
     }
 
-    SubprocessShader shader(comp_src, vert_src, geom_src, frag_src);
+    SubprocessShader shader(
+        comp_src, vert_src, tess_control_src, tess_evaluation_src, geom_src, frag_src);
     ShaderBinaryHeader *binary = shader.get_binary(shared_mem.get_data());
 
     if (binary) {

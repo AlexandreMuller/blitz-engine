@@ -686,6 +686,8 @@ VkPrimitiveTopology to_vk_primitive_topology(const GPUPrimType prim_type)
       return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
     case GPU_PRIM_LINE_STRIP_ADJ:
       return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+    case GPU_PRIM_PATCHES:
+      return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
 
     case GPU_PRIM_NONE:
       break;

@@ -481,6 +481,7 @@ void VKShader::init(const shader::ShaderCreateInfo &info, bool /*is_codegen_only
   is_static_shader_ = info.do_static_compilation_;
   is_compute_shader_ = !info.compute_source_.is_empty() || !info.compute_source_generated.empty();
   use_ray_query_ = bool(info.builtins_combined() & BuiltinBits::RAY_QUERY);
+  patch_control_points_ = info.patch_control_points_;
 }
 
 VKShader::~VKShader()
@@ -509,6 +510,10 @@ void VKShader::build_shader_module(MutableSpan<StringRefNull> sources,
     case shaderc_vertex_shader:
       source_patch = device.glsl_vertex_patch_get(use_ray_query_);
       break;
+    case shaderc_tess_control_shader:
+    case shaderc_tess_evaluation_shader:
+      source_patch = device.glsl_vertex_patch_get(use_ray_query_);
+      break;
     case shaderc_geometry_shader:
       source_patch = device.glsl_geometry_patch_get();
       break;
@@ -533,6 +538,18 @@ void VKShader::vertex_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/
                                        MutableSpan<StringRefNull> sources)
 {
   build_shader_module(sources, shaderc_vertex_shader, vertex_module);
+}
+
+void VKShader::tess_control_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                             MutableSpan<StringRefNull> sources)
+{
+  build_shader_module(sources, shaderc_tess_control_shader, tess_control_module);
+}
+
+void VKShader::tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                                MutableSpan<StringRefNull> sources)
+{
+  build_shader_module(sources, shaderc_tess_evaluation_shader, tess_evaluation_module);
 }
 
 void VKShader::geometry_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
@@ -590,6 +607,8 @@ bool VKShader::finalize(const shader::ShaderCreateInfo *info)
 bool VKShader::finalize_post(Span<PipelineState> pipeline_states)
 {
   bool result = finalize_shader_module(vertex_module, "vertex") &&
+                finalize_shader_module(tess_control_module, "tessellation_control") &&
+                finalize_shader_module(tess_evaluation_module, "tessellation_evaluation") &&
                 finalize_shader_module(geometry_module, "geometry") &&
                 finalize_shader_module(fragment_module, "fragment") &&
                 finalize_shader_module(compute_module, "compute");
@@ -1337,8 +1356,11 @@ bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_st
     graphics_info.vertex_in.vertex_input_key = VKVertexInputDescriptionPool::invalid_key;
 
     graphics_info.shaders.vk_vertex_module = vertex_module.vk_shader_module;
+    graphics_info.shaders.vk_tess_control_module = tess_control_module.vk_shader_module;
+    graphics_info.shaders.vk_tess_evaluation_module = tess_evaluation_module.vk_shader_module;
     graphics_info.shaders.vk_geometry_module = geometry_module.vk_shader_module;
     graphics_info.shaders.vk_fragment_module = fragment_module.vk_shader_module;
+    graphics_info.shaders.patch_control_points = patch_control_points_;
     graphics_info.shaders.vk_pipeline_layout = vk_pipeline_layout;
     graphics_info.shaders.vk_topology = vk_topology;
     graphics_info.shaders.state = pipeline_state.state_;
@@ -1410,8 +1432,11 @@ VkPipeline VKShader::ensure_and_get_graphics_pipeline(
                                                  vertex_input_description_key;
 
   graphics_info.shaders.vk_vertex_module = vertex_module.vk_shader_module;
+  graphics_info.shaders.vk_tess_control_module = tess_control_module.vk_shader_module;
+  graphics_info.shaders.vk_tess_evaluation_module = tess_evaluation_module.vk_shader_module;
   graphics_info.shaders.vk_geometry_module = geometry_module.vk_shader_module;
   graphics_info.shaders.vk_fragment_module = fragment_module.vk_shader_module;
+  graphics_info.shaders.patch_control_points = patch_control_points_;
   graphics_info.shaders.vk_pipeline_layout = vk_pipeline_layout;
   graphics_info.shaders.vk_topology = vk_topology;
   graphics_info.shaders.state = state_manager.state;

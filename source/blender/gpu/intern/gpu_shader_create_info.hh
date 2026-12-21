@@ -871,6 +871,8 @@ struct ShaderCreateInfo {
 
   /** Manually set generated code. */
   std::string vertex_source_generated;
+  std::string tess_control_source_generated;
+  std::string tess_evaluation_source_generated;
   std::string fragment_source_generated;
   std::string compute_source_generated;
   std::string geometry_source_generated;
@@ -1167,9 +1169,12 @@ struct ShaderCreateInfo {
   /* Sources for resources type definitions. */
   Vector<StringRefNull, 0> typedef_sources_;
 
-  StringRefNull vertex_source_, geometry_source_, fragment_source_, compute_source_;
-  StringRefNull vertex_entry_fn_ = "main", geometry_entry_fn_ = "main",
+  StringRefNull vertex_source_, tess_control_source_, tess_evaluation_source_, geometry_source_,
+      fragment_source_, compute_source_;
+  StringRefNull vertex_entry_fn_ = "main", tess_control_entry_fn_ = "main",
+                tess_evaluation_entry_fn_ = "main", geometry_entry_fn_ = "main",
                 fragment_entry_fn_ = "main", compute_entry_fn_ = "main";
+  int patch_control_points_ = 0;
 
   Vector<std::array<StringRefNull, 2>, 0> defines_;
 
@@ -1508,6 +1513,25 @@ struct ShaderCreateInfo {
     return *static_cast<Self *>(this);
   }
 
+  Self &tess_control_source(StringRefNull filename)
+  {
+    tess_control_source_ = filename;
+    return *static_cast<Self *>(this);
+  }
+
+  Self &tess_evaluation_source(StringRefNull filename)
+  {
+    tess_evaluation_source_ = filename;
+    return *static_cast<Self *>(this);
+  }
+
+  Self &patch_control_points(int count)
+  {
+    BLI_assert(count > 0 && count <= 32);
+    patch_control_points_ = count;
+    return *static_cast<Self *>(this);
+  }
+
   Self &fragment_source(StringRefNull filename)
   {
     fragment_source_ = filename;
@@ -1523,6 +1547,18 @@ struct ShaderCreateInfo {
   Self &vertex_function(StringRefNull function_name)
   {
     vertex_entry_fn_ = function_name;
+    return *static_cast<Self *>(this);
+  }
+
+  Self &tess_control_function(StringRefNull function_name)
+  {
+    tess_control_entry_fn_ = function_name;
+    return *static_cast<Self *>(this);
+  }
+
+  Self &tess_evaluation_function(StringRefNull function_name)
+  {
+    tess_evaluation_entry_fn_ = function_name;
     return *static_cast<Self *>(this);
   }
 
@@ -1743,8 +1779,11 @@ struct ShaderCreateInfo {
   {
     TEST_VECTOR_EQUAL(*this, b, builtins_);
     TEST_EQUAL(*this, b, vertex_source_generated);
+    TEST_EQUAL(*this, b, tess_control_source_generated);
+    TEST_EQUAL(*this, b, tess_evaluation_source_generated);
     TEST_EQUAL(*this, b, fragment_source_generated);
     TEST_EQUAL(*this, b, compute_source_generated);
+    TEST_EQUAL(*this, b, geometry_source_generated);
     TEST_EQUAL(*this, b, typedef_source_generated);
     TEST_VECTOR_EQUAL(*this, b, vertex_inputs_);
     TEST_EQUAL(*this, b, geometry_layout_);
@@ -1759,6 +1798,11 @@ struct ShaderCreateInfo {
     TEST_VECTOR_EQUAL(*this, b, typedef_sources_);
     TEST_VECTOR_EQUAL(*this, b, subpass_inputs_);
     TEST_EQUAL(*this, b, vertex_source_);
+    TEST_EQUAL(*this, b, tess_control_source_);
+    TEST_EQUAL(*this, b, tess_evaluation_source_);
+    TEST_EQUAL(*this, b, tess_control_entry_fn_);
+    TEST_EQUAL(*this, b, tess_evaluation_entry_fn_);
+    TEST_EQUAL(*this, b, patch_control_points_);
     TEST_EQUAL(*this, b, geometry_source_);
     TEST_EQUAL(*this, b, fragment_source_);
     TEST_EQUAL(*this, b, compute_source_);

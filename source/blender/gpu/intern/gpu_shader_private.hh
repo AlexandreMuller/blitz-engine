@@ -95,6 +95,10 @@ class Shader {
 
   virtual void vertex_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                        MutableSpan<StringRefNull> sources) = 0;
+  virtual void tess_control_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                             MutableSpan<StringRefNull> sources) = 0;
+  virtual void tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                                MutableSpan<StringRefNull> sources) = 0;
   virtual void geometry_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                          MutableSpan<StringRefNull> sources) = 0;
   virtual void fragment_shader_from_glsl(const shader::ShaderCreateInfo &info,
