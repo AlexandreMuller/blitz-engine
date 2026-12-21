@@ -52,9 +52,12 @@ class VKShader : public Shader {
    */
   bool has_precompiled_pipelines_ = false;
   bool use_ray_query_ = false;
+  int patch_control_points_ = 0;
 
  public:
   VKShaderModule vertex_module;
+  VKShaderModule tess_control_module;
+  VKShaderModule tess_evaluation_module;
   VKShaderModule geometry_module;
   VKShaderModule fragment_module;
   VKShaderModule compute_module;
@@ -75,6 +78,10 @@ class VKShader : public Shader {
 
   void vertex_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                MutableSpan<StringRefNull> sources) override;
+  void tess_control_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                     MutableSpan<StringRefNull> sources) override;
+  void tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                        MutableSpan<StringRefNull> sources) override;
   void geometry_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                  MutableSpan<StringRefNull> sources) override;
   void fragment_shader_from_glsl(const shader::ShaderCreateInfo &info,

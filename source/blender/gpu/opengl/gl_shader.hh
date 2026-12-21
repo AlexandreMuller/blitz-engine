@@ -56,6 +56,8 @@ class GLSources : public Vector<GLSource> {
 struct GLSourcesBaked : NonCopyable {
   std::string comp;
   std::string vert;
+  std::string tess_control;
+  std::string tess_evaluation;
   std::string geom;
   std::string frag;
 
@@ -78,6 +80,8 @@ class GLShader : public Shader {
     GLuint program_id = 0;
     /** Handle for individual shader stages. */
     GLuint vert_shader = 0;
+    GLuint tess_control_shader = 0;
+    GLuint tess_evaluation_shader = 0;
     GLuint geom_shader = 0;
     GLuint frag_shader = 0;
     GLuint compute_shader = 0;
@@ -102,6 +106,7 @@ class GLShader : public Shader {
   /* When true, the shader generates its GLSources but it's not compiled.
    * (Used for subprocess compilation) */
   bool is_codegen_only_ = false;
+  int patch_control_points_ = 0;
 
   /**
    * When the shader uses Specialization Constants these attribute contains the sources to
@@ -109,6 +114,8 @@ class GLShader : public Shader {
    * reduce memory needs.
    */
   GLSources vertex_sources_;
+  GLSources tess_control_sources_;
+  GLSources tess_evaluation_sources_;
   GLSources geometry_sources_;
   GLSources fragment_sources_;
   GLSources compute_sources_;
@@ -143,6 +150,10 @@ class GLShader : public Shader {
   /** Return true on success. */
   void vertex_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                MutableSpan<StringRefNull> sources) override;
+  void tess_control_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                     MutableSpan<StringRefNull> sources) override;
+  void tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo &info,
+                                        MutableSpan<StringRefNull> sources) override;
   void geometry_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                  MutableSpan<StringRefNull> sources) override;
   void fragment_shader_from_glsl(const shader::ShaderCreateInfo &info,

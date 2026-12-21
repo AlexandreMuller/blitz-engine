@@ -20,7 +20,7 @@ namespace blender::gpu {
 constexpr size_t compilation_subprocess_shared_memory_size = 1024 * 1024 * 5; /* 5 MiB */
 
 struct ShaderSourceHeader {
-  enum Type { COMPUTE, GRAPHICS, GRAPHICS_WITH_GEOMETRY_STAGE };
+  enum Type { COMPUTE, GRAPHICS, GRAPHICS_WITH_GEOMETRY_STAGE, GRAPHICS_WITH_TESSELLATION };
   /* The type of program being compiled. */
   Type type;
   /* The source code for all the shader stages (Separated by a null terminator).

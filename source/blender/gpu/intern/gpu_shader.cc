@@ -309,6 +309,19 @@ gpu::Shader *GPU_shader_create_from_info_python(const GPUShaderCreateInfo *_info
                                    includes,
                                    preprocess_source(info.vertex_source_generated)});
 
+    if (!info.tess_control_source_generated.empty()) {
+      info.tess_control_source("gpu_shader_python_tesc.glsl");
+      info.generated_sources.append({"gpu_shader_python_tesc.glsl",
+                                     includes,
+                                     preprocess_source(info.tess_control_source_generated)});
+    }
+    if (!info.tess_evaluation_source_generated.empty()) {
+      info.tess_evaluation_source("gpu_shader_python_tese.glsl");
+      info.generated_sources.append({"gpu_shader_python_tese.glsl",
+                                     includes,
+                                     preprocess_source(info.tess_evaluation_source_generated)});
+    }
+
     info.fragment_source("gpu_shader_python_frag.glsl");
     info.generated_sources.append({"gpu_shader_python_frag.glsl",
                                    includes,
@@ -985,6 +998,40 @@ Shader *ShaderCompiler::compile(const shader::ShaderCreateInfo &orig_info, bool 
     }
 
     shader->vertex_shader_from_glsl(info, sources);
+  }
+
+  if (!info.tess_control_source_.is_empty()) {
+    Vector<StringRefNull> code = gpu_shader_dependency_get_resolved_source(
+        info.tess_control_source_, info.generated_sources, info.name_);
+    Vector<StringRefNull> sources;
+    standard_defines(sources);
+    sources.append("#define GPU_TESS_CONTROL_SHADER\n");
+    sources.append(defines);
+    sources.append(resources);
+    sources.extend(code);
+    if (info.tess_control_entry_fn_ != "main") {
+      sources.append("void main() { ");
+      sources.append(info.tess_control_entry_fn_);
+      sources.append("(); }\n");
+    }
+    shader->tess_control_shader_from_glsl(info, sources);
+  }
+
+  if (!info.tess_evaluation_source_.is_empty()) {
+    Vector<StringRefNull> code = gpu_shader_dependency_get_resolved_source(
+        info.tess_evaluation_source_, info.generated_sources, info.name_);
+    Vector<StringRefNull> sources;
+    standard_defines(sources);
+    sources.append("#define GPU_TESS_EVALUATION_SHADER\n");
+    sources.append(defines);
+    sources.append(resources);
+    sources.extend(code);
+    if (info.tess_evaluation_entry_fn_ != "main") {
+      sources.append("void main() { ");
+      sources.append(info.tess_evaluation_entry_fn_);
+      sources.append("(); }\n");
+    }
+    shader->tess_evaluation_shader_from_glsl(info, sources);
   }
 
   if (!info.fragment_source_.is_empty()) {

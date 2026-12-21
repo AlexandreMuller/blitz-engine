@@ -30,6 +30,9 @@ enum GPUPrimType : int8_t {
   GPU_PRIM_TRIS_ADJ,
   GPU_PRIM_LINE_STRIP_ADJ,
 
+  /* Hardware tessellation. Patch control-point count is defined by ShaderCreateInfo. */
+  GPU_PRIM_PATCHES,
+
   GPU_PRIM_NONE,
 };
 
@@ -85,6 +88,10 @@ inline int gpu_get_prim_count_from_type(uint vertex_len, GPUPrimType prim_type)
     case GPU_PRIM_TRIS_ADJ:
       BLI_assert(vertex_len % 6 == 0);
       return vertex_len / 6;
+
+    case GPU_PRIM_PATCHES:
+      /* Patch size is shader-dependent and cannot be inferred here. */
+      return 0;
 
     default:
       BLI_assert_unreachable();

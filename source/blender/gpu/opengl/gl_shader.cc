@@ -80,6 +80,7 @@ GLShader::~GLShader()
 void GLShader::init(const shader::ShaderCreateInfo &info, bool is_codegen_only)
 {
   is_codegen_only_ = is_codegen_only;
+  patch_control_points_ = info.patch_control_points_;
 
   /* Extract the constants names from info and store them locally. */
   for (const SpecializationConstant &constant : info.specialization_constants_) {
@@ -1188,6 +1189,9 @@ StringRefNull GLShader::glsl_patch_get(GLenum gl_stage)
   if (gl_stage == GL_GEOMETRY_SHADER) {
     return glsl_patch_geometry_get();
   }
+  if (gl_stage == GL_TESS_CONTROL_SHADER || gl_stage == GL_TESS_EVALUATION_SHADER) {
+    return glsl_patch_vertex_get();
+  }
   if (gl_stage == GL_FRAGMENT_SHADER) {
     return glsl_patch_fragment_get();
   }
@@ -1203,6 +1207,10 @@ static StringRefNull stage_name_get(GLenum gl_stage)
   switch (gl_stage) {
     case GL_VERTEX_SHADER:
       return "vertex";
+    case GL_TESS_CONTROL_SHADER:
+      return "tessellation_control";
+    case GL_TESS_EVALUATION_SHADER:
+      return "tessellation_evaluation";
     case GL_GEOMETRY_SHADER:
       return "geometry";
     case GL_FRAGMENT_SHADER:
@@ -1292,6 +1300,12 @@ GLuint GLShader::create_shader_stage(GLenum gl_stage,
         case GL_VERTEX_SHADER:
           this->print_log(sources, log, "VertShader", !status, &parser);
           break;
+        case GL_TESS_CONTROL_SHADER:
+          this->print_log(sources, log, "TessControlShader", !status, &parser);
+          break;
+        case GL_TESS_EVALUATION_SHADER:
+          this->print_log(sources, log, "TessEvaluationShader", !status, &parser);
+          break;
         case GL_GEOMETRY_SHADER:
           this->print_log(sources, log, "GeomShader", !status, &parser);
           break;
@@ -1329,6 +1343,22 @@ void GLShader::vertex_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/
   update_program_and_sources(vertex_sources_, sources);
   main_program_->vert_shader = create_shader_stage(
       GL_VERTEX_SHADER, sources, vertex_sources_, *constants);
+}
+
+void GLShader::tess_control_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                             MutableSpan<StringRefNull> sources)
+{
+  update_program_and_sources(tess_control_sources_, sources);
+  main_program_->tess_control_shader = create_shader_stage(
+      GL_TESS_CONTROL_SHADER, sources, tess_control_sources_, *constants);
+}
+
+void GLShader::tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                                MutableSpan<StringRefNull> sources)
+{
+  update_program_and_sources(tess_evaluation_sources_, sources);
+  main_program_->tess_evaluation_shader = create_shader_stage(
+      GL_TESS_EVALUATION_SHADER, sources, tess_evaluation_sources_, *constants);
 }
 
 void GLShader::geometry_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
@@ -1414,6 +1444,9 @@ void GLShader::bind(const shader::SpecializationConstants *constants_state)
 {
   GLProgram &program = program_get(constants_state);
   glUseProgram(program.program_id);
+  if (patch_control_points_ > 0) {
+    glPatchParameteri(GL_PATCH_VERTICES, patch_control_points_);
+  }
 }
 
 void GLShader::unbind()
@@ -1546,6 +1579,8 @@ size_t GLSourcesBaked::size()
   size_t result = 0;
   result += comp.empty() ? 0 : comp.size() + sizeof('\0');
   result += vert.empty() ? 0 : vert.size() + sizeof('\0');
+  result += tess_control.empty() ? 0 : tess_control.size() + sizeof('\0');
+  result += tess_evaluation.empty() ? 0 : tess_evaluation.size() + sizeof('\0');
   result += geom.empty() ? 0 : geom.size() + sizeof('\0');
   result += frag.empty() ? 0 : frag.size() + sizeof('\0');
   return result;
@@ -1562,6 +1597,8 @@ GLShader::GLProgram::~GLProgram()
   /* This can run from any thread even without a GLContext bound. */
   /* Invalid handles are silently ignored. */
   GLContext::shader_free(vert_shader);
+  GLContext::shader_free(tess_control_shader);
+  GLContext::shader_free(tess_evaluation_shader);
   GLContext::shader_free(geom_shader);
   GLContext::shader_free(frag_shader);
   GLContext::shader_free(compute_shader);
@@ -1579,6 +1616,12 @@ void GLShader::GLProgram::program_link(StringRefNull shader_name)
 
   if (this->vert_shader) {
     glAttachShader(program_id, this->vert_shader);
+  }
+  if (this->tess_control_shader) {
+    glAttachShader(program_id, this->tess_control_shader);
+  }
+  if (this->tess_evaluation_shader) {
+    glAttachShader(program_id, this->tess_evaluation_shader);
   }
   if (this->geom_shader) {
     glAttachShader(program_id, this->geom_shader);
@@ -1620,6 +1663,14 @@ GLShader::GLProgram &GLShader::program_get(const shader::SpecializationConstants
   if (!vertex_sources_.is_empty()) {
     program.vert_shader = create_shader_stage(
         GL_VERTEX_SHADER, {}, vertex_sources_, *constants_state);
+  }
+  if (!tess_control_sources_.is_empty()) {
+    program.tess_control_shader = create_shader_stage(
+        GL_TESS_CONTROL_SHADER, {}, tess_control_sources_, *constants_state);
+  }
+  if (!tess_evaluation_sources_.is_empty()) {
+    program.tess_evaluation_shader = create_shader_stage(
+        GL_TESS_EVALUATION_SHADER, {}, tess_evaluation_sources_, *constants_state);
   }
   if (!geometry_sources_.is_empty()) {
     program.geom_shader = create_shader_stage(
@@ -1663,6 +1714,8 @@ GLSourcesBaked GLShader::get_sources()
   GLSourcesBaked result;
   result.comp = compute_sources_.to_string();
   result.vert = vertex_sources_.to_string();
+  result.tess_control = tess_control_sources_.to_string();
+  result.tess_evaluation = tess_evaluation_sources_.to_string();
   result.geom = geometry_sources_.to_string();
   result.frag = fragment_sources_.to_string();
   return result;
@@ -1736,6 +1789,8 @@ void GLCompilerWorker::compile(const GLSourcesBaked &sources)
 
   add_src(sources.comp);
   add_src(sources.vert);
+  add_src(sources.tess_control);
+  add_src(sources.tess_evaluation);
   add_src(sources.geom);
   add_src(sources.frag);
 
@@ -1747,9 +1802,11 @@ void GLCompilerWorker::compile(const GLSourcesBaked &sources)
   }
   else {
     BLI_assert(sources.comp.empty() && !sources.vert.empty() && !sources.frag.empty());
-    shared_src->type = sources.geom.empty() ?
-                           ShaderSourceHeader::Type::GRAPHICS :
-                           ShaderSourceHeader::Type::GRAPHICS_WITH_GEOMETRY_STAGE;
+    shared_src->type = !sources.tess_control.empty() ?
+                           ShaderSourceHeader::Type::GRAPHICS_WITH_TESSELLATION :
+                           (sources.geom.empty() ?
+                                ShaderSourceHeader::Type::GRAPHICS :
+                                ShaderSourceHeader::Type::GRAPHICS_WITH_GEOMETRY_STAGE);
   }
 
   start_semaphore_->increment();

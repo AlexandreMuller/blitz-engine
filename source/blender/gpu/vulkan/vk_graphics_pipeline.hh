@@ -25,7 +25,8 @@ namespace blender::gpu {
 
 struct VKGraphicsPipelineCreateInfoBuilder {
   VkPipelineRenderingCreateInfo vk_pipeline_rendering_create_info;
-  std::array<VkPipelineShaderStageCreateInfo, 3> vk_pipeline_shader_stage_create_info;
+  std::array<VkPipelineShaderStageCreateInfo, 5> vk_pipeline_shader_stage_create_info;
+  VkPipelineTessellationStateCreateInfo vk_pipeline_tessellation_state_create_info;
   VkSpecializationInfo vk_specialization_info;
   Array<VkSpecializationMapEntry> vk_specialization_map_entries;
   VkPipelineInputAssemblyStateCreateInfo vk_pipeline_input_assembly_state_create_info;
@@ -65,6 +66,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     }
 
     build_shader_stages(graphics_info.shaders);
+    build_tessellation_state(graphics_info.shaders);
     const bool do_specialization_constants =
         !graphics_info.shaders.specialization_constants.is_empty();
     if (do_specialization_constants) {
@@ -113,6 +115,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     build_graphics_pipeline_shaders_lib(shaders_info, vk_pipeline_base);
 
     build_shader_stages(shaders_info);
+    build_tessellation_state(shaders_info);
     const bool do_specialization_constants = !shaders_info.specialization_constants.is_empty();
     if (do_specialization_constants) {
       build_specialization_constants(shaders_info);
@@ -149,10 +152,9 @@ struct VKGraphicsPipelineCreateInfoBuilder {
     vk_graphics_pipeline_create_info = {};
     vk_graphics_pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     vk_graphics_pipeline_create_info.pNext = &vk_pipeline_rendering_create_info;
-    vk_graphics_pipeline_create_info.stageCount = graphics_info.shaders.vk_geometry_module ==
-                                                          VK_NULL_HANDLE ?
-                                                      2 :
-                                                      3;
+    vk_graphics_pipeline_create_info.stageCount =
+        2 + (graphics_info.shaders.vk_geometry_module != VK_NULL_HANDLE) +
+        2 * (graphics_info.shaders.vk_tess_control_module != VK_NULL_HANDLE);
     vk_graphics_pipeline_create_info.pStages = vk_pipeline_shader_stage_create_info.data();
     vk_graphics_pipeline_create_info.pInputAssemblyState =
         &vk_pipeline_input_assembly_state_create_info;
@@ -207,7 +209,8 @@ struct VKGraphicsPipelineCreateInfoBuilder {
         &vk_graphics_pipeline_library_create_info,
         VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
             VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
-        shaders_info.vk_geometry_module == VK_NULL_HANDLE ? 2u : 3u,
+        2u + (shaders_info.vk_geometry_module != VK_NULL_HANDLE) +
+            2u * (shaders_info.vk_tess_control_module != VK_NULL_HANDLE),
         vk_pipeline_shader_stage_create_info.data(),
         nullptr,
         nullptr,
@@ -260,33 +263,49 @@ struct VKGraphicsPipelineCreateInfoBuilder {
 
   void build_shader_stages(const VKGraphicsInfo::Shaders &shaders_info)
   {
-    vk_pipeline_shader_stage_create_info[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                               nullptr,
-                                               0,
-                                               VK_SHADER_STAGE_VERTEX_BIT,
-                                               shaders_info.vk_vertex_module,
-                                               "main",
-                                               nullptr};
-    vk_pipeline_shader_stage_create_info[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                               nullptr,
-                                               0,
-                                               VK_SHADER_STAGE_FRAGMENT_BIT,
-                                               shaders_info.vk_fragment_module,
-                                               "main",
-                                               nullptr};
-    vk_pipeline_shader_stage_create_info[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                               nullptr,
-                                               0,
-                                               VK_SHADER_STAGE_GEOMETRY_BIT,
-                                               shaders_info.vk_geometry_module,
-                                               "main",
-                                               nullptr};
+    auto stage = [](VkShaderStageFlagBits stage_bit, VkShaderModule module) {
+      return VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                             nullptr,
+                                             0,
+                                             stage_bit,
+                                             module,
+                                             "main",
+                                             nullptr};
+    };
+    int index = 0;
+    vk_pipeline_shader_stage_create_info[index++] = stage(VK_SHADER_STAGE_VERTEX_BIT,
+                                                          shaders_info.vk_vertex_module);
+    if (shaders_info.vk_tess_control_module != VK_NULL_HANDLE) {
+      vk_pipeline_shader_stage_create_info[index++] = stage(
+          VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, shaders_info.vk_tess_control_module);
+      vk_pipeline_shader_stage_create_info[index++] = stage(
+          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, shaders_info.vk_tess_evaluation_module);
+    }
+    if (shaders_info.vk_geometry_module != VK_NULL_HANDLE) {
+      vk_pipeline_shader_stage_create_info[index++] = stage(VK_SHADER_STAGE_GEOMETRY_BIT,
+                                                            shaders_info.vk_geometry_module);
+    }
+    vk_pipeline_shader_stage_create_info[index++] = stage(VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                          shaders_info.vk_fragment_module);
+  }
+
+  void build_tessellation_state(const VKGraphicsInfo::Shaders &shaders_info)
+  {
+    vk_pipeline_tessellation_state_create_info = {
+        VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+        nullptr,
+        0,
+        shaders_info.patch_control_points};
+    vk_graphics_pipeline_create_info.pTessellationState =
+        shaders_info.vk_tess_control_module != VK_NULL_HANDLE ?
+            &vk_pipeline_tessellation_state_create_info :
+            nullptr;
   }
 
   void build_specialization_constants(const VKGraphicsInfo::Shaders &shaders_info)
   {
     vk_specialization_map_entries.reinitialize(shaders_info.specialization_constants.size());
-    for (int index : IndexRange(3)) {
+    for (int index : IndexRange(vk_graphics_pipeline_create_info.stageCount)) {
       vk_pipeline_shader_stage_create_info[index].pSpecializationInfo = &vk_specialization_info;
     }
     for (uint32_t index : IndexRange(shaders_info.specialization_constants.size())) {
@@ -342,6 +361,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
              VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
              VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+             VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
              VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY) ?
             VK_FALSE :
             VK_TRUE;

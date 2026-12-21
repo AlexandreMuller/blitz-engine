@@ -167,6 +167,16 @@ class MTLShader : public Shader {
   /* Assign GLSL source. */
   void vertex_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                MutableSpan<StringRefNull> sources) override;
+  void tess_control_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                     MutableSpan<StringRefNull> /*sources*/) override
+  {
+    BLI_assert_msg(false, "Tessellation is not implemented by the Metal backend");
+  }
+  void tess_evaluation_shader_from_glsl(const shader::ShaderCreateInfo & /*info*/,
+                                        MutableSpan<StringRefNull> /*sources*/) override
+  {
+    BLI_assert_msg(false, "Tessellation is not implemented by the Metal backend");
+  }
   void geometry_shader_from_glsl(const shader::ShaderCreateInfo &info,
                                  MutableSpan<StringRefNull> sources) override;
   void fragment_shader_from_glsl(const shader::ShaderCreateInfo &info,

@@ -246,6 +246,21 @@ void ShaderCreateInfo::finalize(const bool recursive)
       assert_no_overlap(info, vertex_source_.is_empty(), "Vertex source already existing");
       vertex_source_ = info.vertex_source_;
     }
+    if (!info.tess_control_source_.is_empty()) {
+      assert_no_overlap(
+          info, tess_control_source_.is_empty(), "Tessellation control source already existing");
+      tess_control_source_ = info.tess_control_source_;
+    }
+    if (!info.tess_evaluation_source_.is_empty()) {
+      assert_no_overlap(info,
+                        tess_evaluation_source_.is_empty(),
+                        "Tessellation evaluation source already existing");
+      tess_evaluation_source_ = info.tess_evaluation_source_;
+    }
+    if (info.patch_control_points_ != 0) {
+      assert_no_overlap(info, patch_control_points_ == 0, "Patch control points already defined");
+      patch_control_points_ = info.patch_control_points_;
+    }
     if (!info.geometry_source_.is_empty()) {
       assert_no_overlap(info, geometry_source_.is_empty(), "Geometry source already existing");
       geometry_source_ = info.geometry_source_;
@@ -263,6 +278,18 @@ void ShaderCreateInfo::finalize(const bool recursive)
     if (info.vertex_entry_fn_ != "main") {
       assert_no_overlap(info, vertex_entry_fn_ == "main", "Vertex function already existing");
       vertex_entry_fn_ = info.vertex_entry_fn_;
+    }
+    if (info.tess_control_entry_fn_ != "main") {
+      assert_no_overlap(info,
+                        tess_control_entry_fn_ == "main",
+                        "Tessellation control function already existing");
+      tess_control_entry_fn_ = info.tess_control_entry_fn_;
+    }
+    if (info.tess_evaluation_entry_fn_ != "main") {
+      assert_no_overlap(info,
+                        tess_evaluation_entry_fn_ == "main",
+                        "Tessellation evaluation function already existing");
+      tess_evaluation_entry_fn_ = info.tess_evaluation_entry_fn_;
     }
     if (info.geometry_entry_fn_ != "main") {
       assert_no_overlap(info, geometry_entry_fn_ == "main", "Geometry function already existing");
@@ -346,6 +373,19 @@ std::string ShaderCreateInfo::check_error() const
     if (!this->fragment_source_.is_empty()) {
       error += "Compute shader has fragment_source_ shader attached in " + this->name_ + ".\n";
     }
+  }
+
+  const bool has_tess_control = !this->tess_control_source_.is_empty();
+  const bool has_tess_evaluation = !this->tess_evaluation_source_.is_empty();
+  if (has_tess_control != has_tess_evaluation) {
+    error += "Shader " + this->name_ +
+             " must define both tessellation control and evaluation shaders.\n";
+  }
+  if (has_tess_control && this->patch_control_points_ == 0) {
+    error += "Shader " + this->name_ + " has tessellation but no patch control point count.\n";
+  }
+  if (!has_tess_control && this->patch_control_points_ != 0) {
+    error += "Shader " + this->name_ + " has patch control points but no tessellation shaders.\n";
   }
 
   if (!this->geometry_source_.is_empty()) {

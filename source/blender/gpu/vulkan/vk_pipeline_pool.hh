@@ -81,9 +81,12 @@ struct VKGraphicsInfo {
   struct Shaders {
     VkPipelineLayout vk_pipeline_layout;
     VkShaderModule vk_vertex_module;
+    VkShaderModule vk_tess_control_module;
+    VkShaderModule vk_tess_evaluation_module;
     VkShaderModule vk_geometry_module;
     VkShaderModule vk_fragment_module;
     VkPrimitiveTopology vk_topology;
+    uint32_t patch_control_points;
     uint32_t viewport_count;
     /**
      * Viewports & scissors baked into the pipeline when
@@ -99,9 +102,12 @@ struct VKGraphicsInfo {
     bool operator==(const Shaders &other) const
     {
       return vk_vertex_module == other.vk_vertex_module &&
+             vk_tess_control_module == other.vk_tess_control_module &&
+             vk_tess_evaluation_module == other.vk_tess_evaluation_module &&
              vk_geometry_module == other.vk_geometry_module &&
              vk_fragment_module == other.vk_fragment_module &&
              vk_pipeline_layout == other.vk_pipeline_layout && vk_topology == other.vk_topology &&
+             patch_control_points == other.patch_control_points &&
              viewport_count == other.viewport_count && state == other.state &&
              specialization_constants == other.specialization_constants &&
              has_depth == other.has_depth && has_stencil == other.has_stencil &&
@@ -120,10 +126,13 @@ struct VKGraphicsInfo {
       hash = hash * 33 ^ XXH3_64bits(viewports.data(), viewports.size() * sizeof(VkViewport));
       hash = hash * 33 ^ XXH3_64bits(scissors.data(), scissors.size() * sizeof(VkRect2D));
       hash = hash * 33 ^ uint64_t(vk_vertex_module);
+      hash = hash * 33 ^ uint64_t(vk_tess_control_module);
+      hash = hash * 33 ^ uint64_t(vk_tess_evaluation_module);
       hash = hash * 33 ^ uint64_t(vk_geometry_module);
       hash = hash * 33 ^ uint64_t(vk_fragment_module);
       hash = hash * 33 ^ uint64_t(vk_pipeline_layout);
       hash = hash * 33 ^ uint64_t(vk_topology);
+      hash = hash * 33 ^ uint64_t(patch_control_points);
       hash = hash * 33 ^ state.data;
       hash = hash * 33 ^ specialization_constants.hash();
       hash = hash * 33 ^ (uint64_t(has_depth) << 1 | uint64_t(has_stencil));

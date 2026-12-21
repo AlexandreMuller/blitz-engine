@@ -575,6 +575,8 @@ set(GLSL_SRC
   shaders/python/gpu_shader_python_colorspace_lib.glsl
   shaders/python/gpu_shader_python_comp.glsl
   shaders/python/gpu_shader_python_frag.glsl
+  shaders/python/gpu_shader_python_tesc.glsl
+  shaders/python/gpu_shader_python_tese.glsl
   shaders/python/gpu_shader_python_typedef_lib.glsl
   shaders/python/gpu_shader_python_vert.glsl
 
