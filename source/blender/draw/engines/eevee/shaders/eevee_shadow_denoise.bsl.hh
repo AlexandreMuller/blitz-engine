@@ -210,14 +210,19 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
       else {
         float3 in_radiance = colorspace::safe_color(srt.load_radiance_direct(texel, bin));
 
-        /* Current frame 3x3 neighborhood statistics for history clamping (anti-ghosting).
-         * The same samples seed a spatial luminance-moments estimate used while the temporal
-         * history is still short. */
-        float3 clamp_min = in_radiance;
-        float3 clamp_max = in_radiance;
+        /* Current frame 3x3 neighborhood statistics in YCoCg for history clamping
+         * (mean +/- stddev instead of raw RGB min/max, which is inflated by noisy outliers).
+         * Luminance moments (m1, m2) are still accumulated in linear RGB to seed the
+         * spatial variance estimate while history length < 4. */
+        float3 in_radiance_ycocg = colorspace::YCoCg_from_scene_linear(in_radiance);
+        float3 y_mean = in_radiance_ycocg;
+        float3 y_moment = in_radiance_ycocg * in_radiance_ycocg;
+        float y_count = 1.0f;
+
         float neighbor_m1 = luminance(in_radiance);
         float neighbor_m2 = neighbor_m1 * neighbor_m1;
         float neighbor_count = 1.0f;
+
         for (int y = -1; y <= 1; y++) {
           for (int x = -1; x <= 1; x++) {
             if (x == 0 && y == 0) {
@@ -227,23 +232,33 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
             if (!in_texture_range(sample_texel, srt.direct_radiance_1_tx)) {
               continue;
             }
-            /* Reject neighbors without surface data for this bin. */
             if (reader.read_bin(sample_texel, uchar(bin)).type == CLOSURE_NONE_ID) {
               continue;
             }
-            float3 radiance = srt.load_radiance_direct(sample_texel, bin);
-            clamp_min = min(clamp_min, radiance);
-            clamp_max = max(clamp_max, radiance);
-            float radiance_lum = luminance(radiance);
+
+            float3 neighbor_radiance = colorspace::safe_color(
+                srt.load_radiance_direct(sample_texel, bin));
+            float3 neighbor_ycocg = colorspace::YCoCg_from_scene_linear(neighbor_radiance);
+            y_mean += neighbor_ycocg;
+            y_moment += neighbor_ycocg * neighbor_ycocg;
+            y_count += 1.0f;
+
+            float radiance_lum = luminance(neighbor_radiance);
             neighbor_m1 += radiance_lum;
             neighbor_m2 += radiance_lum * radiance_lum;
             neighbor_count += 1.0f;
           }
         }
-        /* Slight expansion to avoid clipping valid reprojected history. */
-        float3 pad = (clamp_max - clamp_min) * 0.25f + 1e-4f;
-        clamp_min -= pad;
-        clamp_max += pad;
+
+        y_mean *= safe_rcp(y_count);
+        /* Clamp variance at 0 before sqrt: max(0, E[x^2] - E[x]^2) avoids turning
+         * negative float32 cancellation on bright HDR values into fake variance. */
+        float3 y_variance = max(y_moment * safe_rcp(y_count) - y_mean * y_mean, float3(0.0f));
+        /* Minimum deviation of 5% of local magnitude prevents history lock-in on
+         * perfectly clean highlights while keeping numeric noise out of the box. */
+        float3 y_deviation = max(sqrt(y_variance), max(float3(1e-4f), abs(y_mean) * 0.05f));
+        float3 clamp_min_ycocg = y_mean - y_deviation * 0.75f;
+        float3 clamp_max_ycocg = y_mean + y_deviation * 0.75f;
 
         /* Gather and validate the 4 bilinear history taps (disocclusion detection). */
         float4 h_01 = srt.history_tap(base_texel + int2(0, 1), bin, bilinear_weights.x, scene_z);
@@ -268,10 +283,16 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
         float out_m2 = cur_m2;
 
         if (history.w > 1e-3f) {
-          float3 history_radiance = clamp(history.rgb / history.w, clamp_min, clamp_max);
-          /* Adaptive accumulation driven by the history length: the longer the validated
-           * history, the higher its weight. Capped at 64 frames and reduced on fast motion
-           * to limit smearing. */
+          /* Reprojected history is stored in linear RGB. Convert to YCoCg, clamp to the
+           * local mean +/- deviation box, then convert back. safe_color guards against
+           * negative RGB produced by chroma (Co/Cg) clamping near saturated colors. */
+          float3 history_ycocg = colorspace::YCoCg_from_scene_linear(history.rgb / history.w);
+          history_ycocg = clamp(history_ycocg, clamp_min_ycocg, clamp_max_ycocg);
+          float3 history_radiance = colorspace::safe_color(
+              colorspace::scene_linear_from_YCoCg(history_ycocg));
+
+          /* Adaptive accumulation driven by the history length (capped at 64 frames),
+           * reduced on fast motion to limit smearing. */
           len = min(moments.b / history.w + 1.0f, 64.0f);
           float blend = min(1.0f - 1.0f / len, 0.9f);
           blend *= 1.0f - saturate(velocity_px * 0.02f);
