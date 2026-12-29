@@ -8,6 +8,10 @@
 
 #include "BLT_translation.hh"
 
+#include "BKE_global.hh"
+#include "BKE_node_tree_update.hh"
+
+#include "DEG_depsgraph_query.hh"
 #include "DNA_node_types.h"
 
 #include "RNA_define.hh"
@@ -407,6 +411,9 @@ static void rna_NodeSocket_update(Main *bmain, Scene * /*scene*/, PointerRNA *pt
   bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
 
   BKE_ntree_update_tag_socket_property(ntree, sock);
+  if (G.is_game_runtime && DEG_is_original_id(&ntree->id)) {
+    BKE_ntree_socket_hot_update_tag(ntree, sock);
+  }
   BKE_main_ensure_invariants(*bmain, ntree->id);
 }
 

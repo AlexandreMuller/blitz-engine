@@ -173,6 +173,7 @@ struct Global {
    * UPBGE global variables
    */
   bool is_blenderplayer;
+  bool is_game_runtime = false;
 
   /**
    * Message to show when loading a `.blend` file attempts to execute

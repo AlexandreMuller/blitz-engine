@@ -45,6 +45,7 @@
 #include "BLI_math_base.hh"
 #include "BKE_mball.hh"
 #include "BKE_modifier.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_object.hh"
 #include "BKE_particle.h"
 #include "BKE_scene.hh"
@@ -1231,6 +1232,9 @@ void KX_Scene::RenderAfterCameraSetup(KX_Camera *cam,
     blender::float4x4 m = cam->GetBlenderObject()->object_to_world();
     DRW_bge_cam_trace_stage("ob_orig", cam->GetName().c_str(), &m[0][0], false, nullptr);
   }
+
+  BKE_ntree_socket_hot_update_flush(
+      CTX_data_depsgraph_pointer(KX_GetActiveEngine()->GetContext()));
 
   // Only evaluate the depsgraph when something structural changed.
   // The first frame always evaluates the depsgraph to ensure a valid evaluated state.
