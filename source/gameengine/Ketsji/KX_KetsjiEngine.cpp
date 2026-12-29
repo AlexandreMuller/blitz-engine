@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <iostream>
 
+#include "BKE_global.hh"
 #include "BLI_rect.hh"
 #include "DNA_scene_types.h"
 #include "DRW_render.hh"
@@ -165,6 +166,8 @@ KX_KetsjiEngine::KX_KetsjiEngine(KX_ISystem *system,
       m_showCameraFrustum(KX_DebugOption::DISABLE),
       m_showShadowFrustum(KX_DebugOption::DISABLE)
 {
+  G.is_game_runtime = true;
+
   for (int i = tc_first; i < tc_numCategories; i++) {
     m_logger.AddCategory((KX_TimeCategory)i);
   }
@@ -191,6 +194,8 @@ KX_KetsjiEngine::~KX_KetsjiEngine()
 #endif
 
   m_scenes->Release();
+
+  G.is_game_runtime = false;
 }
 
 /* EEVEE integration */

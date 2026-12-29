@@ -15,6 +15,7 @@
 
 namespace blender {
 
+struct Depsgraph;
 struct ID;
 struct ImageUser;
 struct Main;
@@ -106,5 +107,8 @@ void BKE_ntree_update_after_single_tree_change(Main &bmain,
  * temporary node tree that is not in bmain.
  */
 void BKE_ntree_update_without_main(bNodeTree &tree);
+
+void BKE_ntree_socket_hot_update_tag(bNodeTree *ntree, bNodeSocket *socket);
+void BKE_ntree_socket_hot_update_flush(Depsgraph *depsgraph);
 
 }  // namespace blender

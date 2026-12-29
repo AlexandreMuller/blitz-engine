@@ -7,6 +7,7 @@
  */
 
 #include <fmt/format.h>
+#include <mutex>
 
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
@@ -19,7 +20,9 @@
 #include "BLI_string_utf8_symbols.hh"
 #include "BLI_vector_set.hh"
 
+#include "DNA_ID.h"
 #include "DNA_anim_types.h"
+#include "DNA_material_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_types.h"
 #include "DNA_sequence_types.h"
@@ -54,6 +57,9 @@
 #include "NOD_texture.h"
 
 #include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
+
+#include "GPU_material.hh"
 
 #include "BLT_translation.hh"
 
@@ -2441,6 +2447,175 @@ void BKE_ntree_update_without_main(bNodeTree &tree)
   bke::NodeTreeMainUpdater updater{nullptr, params};
   updater.update_rooted({&tree});
   tree.runtime->is_updating = false;
+}
+
+namespace {
+
+struct NodeSocketHotUpdate {
+  bNodeTree *ntree;
+  int node_identifier;
+  char socket_identifier[64];
+  eNodeSocketInOut in_out;
+  uint8_t socket_type;
+  float value[4];
+};
+
+std::mutex &socket_hot_update_mutex()
+{
+  static std::mutex mutex;
+  return mutex;
+}
+
+Vector<NodeSocketHotUpdate> &socket_hot_updates()
+{
+  static Vector<NodeSocketHotUpdate> updates;
+  return updates;
+}
+
+void socket_hot_update_read(const bNodeSocket *socket, float r_value[4])
+{
+  r_value[0] = 0.0f;
+  r_value[1] = 0.0f;
+  r_value[2] = 0.0f;
+  r_value[3] = 0.0f;
+  switch (socket->type) {
+    case SOCK_FLOAT:
+      r_value[0] = socket->default_value_typed<bNodeSocketValueFloat>()->value;
+      break;
+    case SOCK_INT:
+      r_value[0] = float(socket->default_value_typed<bNodeSocketValueInt>()->value);
+      break;
+    case SOCK_BOOLEAN:
+      r_value[0] = socket->default_value_typed<bNodeSocketValueBoolean>()->value ? 1.0f : 0.0f;
+      break;
+    case SOCK_VECTOR: {
+      const float *src = socket->default_value_typed<bNodeSocketValueVector>()->value;
+      for (int i = 0; i < 4; i++) {
+        r_value[i] = src[i];
+      }
+      break;
+    }
+    case SOCK_RGBA: {
+      const float *src = socket->default_value_typed<bNodeSocketValueRGBA>()->value;
+      for (int i = 0; i < 4; i++) {
+        r_value[i] = src[i];
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void socket_hot_update_write(bNodeSocket *socket, const float value[4])
+{
+  switch (socket->type) {
+    case SOCK_FLOAT:
+      socket->default_value_typed<bNodeSocketValueFloat>()->value = value[0];
+      break;
+    case SOCK_INT:
+      socket->default_value_typed<bNodeSocketValueInt>()->value = int(value[0]);
+      break;
+    case SOCK_BOOLEAN:
+      socket->default_value_typed<bNodeSocketValueBoolean>()->value = value[0] != 0.0f;
+      break;
+    case SOCK_VECTOR: {
+      float *dst = socket->default_value_typed<bNodeSocketValueVector>()->value;
+      for (int i = 0; i < 4; i++) {
+        dst[i] = value[i];
+      }
+      break;
+    }
+    case SOCK_RGBA: {
+      float *dst = socket->default_value_typed<bNodeSocketValueRGBA>()->value;
+      for (int i = 0; i < 4; i++) {
+        dst[i] = value[i];
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
+void BKE_ntree_socket_hot_update_tag(bNodeTree *ntree, bNodeSocket *socket)
+{
+  if (ntree == nullptr || socket == nullptr) {
+    return;
+  }
+  if (!ELEM(socket->type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA)) {
+    return;
+  }
+  if (socket->default_value == nullptr) {
+    return;
+  }
+  ntree->ensure_topology_cache();
+  const bNode &node = socket->owner_node();
+
+  NodeSocketHotUpdate update{};
+  update.ntree = ntree;
+  update.node_identifier = node.identifier;
+  STRNCPY(update.socket_identifier, socket->identifier);
+  update.in_out = socket->in_out;
+  update.socket_type = socket->type;
+  socket_hot_update_read(socket, update.value);
+
+  std::lock_guard lock(socket_hot_update_mutex());
+  Vector<NodeSocketHotUpdate> &updates = socket_hot_updates();
+  for (NodeSocketHotUpdate &existing : updates) {
+    if (existing.ntree == update.ntree && existing.node_identifier == update.node_identifier &&
+        existing.in_out == update.in_out &&
+        STREQ(existing.socket_identifier, update.socket_identifier))
+    {
+      existing = update;
+      return;
+    }
+  }
+  updates.append(update);
+}
+
+void BKE_ntree_socket_hot_update_flush(Depsgraph *depsgraph)
+{
+  if (depsgraph == nullptr) {
+    return;
+  }
+  Vector<NodeSocketHotUpdate> updates;
+  {
+    std::lock_guard lock(socket_hot_update_mutex());
+    updates = socket_hot_updates();
+    socket_hot_updates().clear();
+  }
+  if (updates.is_empty()) {
+    return;
+  }
+  for (const NodeSocketHotUpdate &update : updates) {
+    ID *owner = update.ntree->owner_id;
+    if (owner == nullptr || GS(owner->name) != ID_MA) {
+      continue;
+    }
+    Material *ma_orig = reinterpret_cast<Material *>(owner);
+    if (ma_orig->nodetree != update.ntree) {
+      continue;
+    }
+    Material *ma_cow = reinterpret_cast<Material *>(DEG_get_evaluated_id(depsgraph, &ma_orig->id));
+    if (ma_cow == nullptr || ma_cow == ma_orig || ma_cow->nodetree == nullptr) {
+      continue;
+    }
+    bNode *node = ma_cow->nodetree->node_by_id(update.node_identifier);
+    if (node == nullptr) {
+      continue;
+    }
+    const UString identifier{StringRef(update.socket_identifier)};
+    bNodeSocket *dst = update.in_out == SOCK_IN ? node->input_by_identifier(identifier) :
+                                                  node->output_by_identifier(identifier);
+    if (dst == nullptr || dst->type != update.socket_type || dst->default_value == nullptr) {
+      continue;
+    }
+    socket_hot_update_write(dst, update.value);
+    GPU_material_free(&ma_cow->gpumaterial);
+  }
 }
 
 }  // namespace blender
