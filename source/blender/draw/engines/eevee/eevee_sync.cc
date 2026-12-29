@@ -236,7 +236,7 @@ static bool bge_merged_prepass_enabled()
 {
   static const bool enabled = []() {
     const char *env = getenv("BGE_PREPASS_MERGE");
-    return env == nullptr || (env[0] != '0' && env[0] != 'f' && env[0] != 'F');
+    return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
   }();
   return enabled;
 }
