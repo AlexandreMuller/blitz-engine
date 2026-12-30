@@ -46,14 +46,16 @@ static const float INV_ATMOSPHERE_THICKNESS = 1.0f / ATMOSPHERE_THICKNESS;
 static const float ATMOSPHERE_RADIUS = EARTH_RADIUS + ATMOSPHERE_THICKNESS;
 
 /* Reduced ray marching step counts enabled by quadratic step distribution and LUT caching. */
-static const int TRANSMITTANCE_STEPS = 12;
-static const int IN_SCATTERING_STEPS = 8;
+static const int TRANSMITTANCE_STEPS = 32;
+static const int IN_SCATTERING_STEPS = 32;
+/* Direct ray marching steps for the Sun disc transmittance (reference quadrature). */
+static const int SUN_TRANSMITTANCE_STEPS = 64;
 
 /* LUT resolutions. */
-static const int TRANSMITTANCE_RES_X = 64;
-static const int TRANSMITTANCE_RES_Y = 16;
-static const int MULTISCATTERING_RES_X = 32;
-static const int MULTISCATTERING_RES_Y = 32;
+static const int TRANSMITTANCE_RES_X = 256;
+static const int TRANSMITTANCE_RES_Y = 64;
+static const int MULTISCATTERING_RES_X = 64;
+static const int MULTISCATTERING_RES_Y = 64;
 
 /* Fast exponential constants. */
 static const float INV_LN2 = 1.4426950408889634f;
@@ -62,16 +64,11 @@ static const float INV_LN2 = 1.4426950408889634f;
 static const float4 SUN_SPECTRAL_IRRADIANCE = make_float4(1.679f, 1.828f, 1.986f, 1.307f);
 static const float4 MOLECULAR_SCATTERING_COEFFICIENT_BASE = make_float4(
     6.605e-3f, 1.067e-2f, 1.842e-2f, 3.156e-2f);
-static const float INV_MOLECULAR_HEIGHT_SCALE = 1.0f / 8.0f;
 
 static const float4 OZONE_ABSORPTION_CROSS_SECTION = make_float4(
     3.472e-25f, 3.914e-25f, 1.349e-25f, 11.03e-27f);
 /* Average ozone dobson of monthly mean values. */
 static const float OZONE_MEAN_DOBSON = 334.5f;
-/* Peak ozone molecular density at 25 km matching original log-normal profile. */
-static const float OZONE_PEAK_DENSITY = 1.5141896e19f;
-static const float OZONE_LAYER_CENTER_KM = 25.0f;
-static const float INV_OZONE_LAYER_HALF_WIDTH = 1.0f / 15.0f;
 
 static const float4 AEROSOL_ABSORPTION_CROSS_SECTION = make_float4(
     2.8722e-24f, 4.6168e-24f, 7.9706e-24f, 1.3578e-23f);
@@ -110,17 +107,15 @@ inline float aerosol_phase_function(const float cos_theta)
   return M_1_4PI_F * (1.0f - SQR_G) / (den * sqrtf(den));
 }
 
-/* Exponential profile replacing powf(h, 1.16364243f) in the inner ray-marching loop. */
 inline float4 get_molecular_scattering_coefficient(const float h)
 {
-  return MOLECULAR_SCATTERING_COEFFICIENT_BASE * exp2f(-h * INV_MOLECULAR_HEIGHT_SCALE * INV_LN2);
+  return MOLECULAR_SCATTERING_COEFFICIENT_BASE * expf(-0.07771971f * powf(h, 1.16364243f));
 }
 
-/* Linear tent function (Hillaire 2020) replacing logf/expf ozone profile in the inner loop. */
 inline float4 get_molecular_absorption_coefficient(const float h)
 {
-  const float tent = fmaxf(0.0f, 1.0f - fabsf(h - OZONE_LAYER_CENTER_KM) * INV_OZONE_LAYER_HALF_WIDTH);
-  const float density = OZONE_PEAK_DENSITY * tent;
+  const float log_h = logf(fmaxf(h, 1e-4f));
+  const float density = 3.78547397e20f * expf(-sqr(log_h - 3.22261f) * 5.55555555f - log_h);
   return OZONE_ABSORPTION_CROSS_SECTION * (OZONE_MEAN_DOBSON * density);
 }
 
@@ -160,18 +155,20 @@ class SkyMultipleScattering {
   SkyMultipleScattering &operator=(const SkyMultipleScattering &) = delete;
 
   /* Compute atmosphere's transmittance from the given altitude to the sun. */
-  float4 get_transmittance(const float cos_theta, const float normalized_altitude) const
+  float4 get_transmittance(const float cos_theta,
+                           const float normalized_altitude,
+                           const int steps = TRANSMITTANCE_STEPS) const
   {
     const float3 sun_dir = sun_direction(cos_theta);
     const float r0 = mix(EARTH_RADIUS, ATMOSPHERE_RADIUS, normalized_altitude);
     const float3 ray_origin = make_float3(0.0f, 0.0f, r0);
     const float t_d = ray_sphere_intersection(ray_origin, sun_dir, ATMOSPHERE_RADIUS);
-    const float t_step = t_d / float(TRANSMITTANCE_STEPS);
+    const float t_step = t_d / float(steps);
     const float r0_sq = r0 * r0;
     const float two_r0_sz = 2.0f * r0 * sun_dir.z;
 
     float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int step = 0; step < TRANSMITTANCE_STEPS; step++) {
+    for (int step = 0; step < steps; step++) {
       const float t = (step + 0.5f) * t_step;
       const float dist = sqrtf(t * t + two_r0_sz * t + r0_sq);
       const float altitude = fmaxf(dist - EARTH_RADIUS, 0.0f);
@@ -237,11 +234,10 @@ class SkyMultipleScattering {
       const float4 ms = lookup_multiscattering_lut(sample_cos_theta, normalized_altitude);
 
       const float4 total_scattering = molecular_scattering + aerosol_scattering;
-      const float4 S = SUN_SPECTRAL_IRRADIANCE *
-                       ((molecular_scattering * molecular_phase +
-                         aerosol_scattering * aerosol_phase) *
-                            transmittance_to_sun +
-                        total_scattering * ms);
+      const float4 S = SUN_SPECTRAL_IRRADIANCE * ((molecular_scattering * molecular_phase +
+                                                   aerosol_scattering * aerosol_phase) *
+                                                      transmittance_to_sun +
+                                                  total_scattering * ms);
 
       const float4 step_transmittance = fast_exp4(-dt * extinction);
       /* Energy-conserving analytical integration (Frostbite / Sébastien Hillaire). */
@@ -254,14 +250,14 @@ class SkyMultipleScattering {
     return L_inscattering;
   }
 
-  /* Fast Sun-disc transmittance lookup using the cached transmittance LUT. */
-  float4 lookup_sun_transmittance(const float cos_theta, const float normalized_altitude) const
+  /* Sun-disc transmittance by direct ray marching (avoids LUT interpolation error). */
+  float4 sun_transmittance(const float cos_theta, const float normalized_altitude) const
   {
-    return lookup_transmittance(cos_theta, normalized_altitude);
+    return get_transmittance(cos_theta, normalized_altitude, SUN_TRANSMITTANCE_STEPS);
   }
 
  private:
-  /* Precompute Transmittance LUT (64x16) and Multiple Scattering LUT (32x32). Constructor only. */
+  /* Precompute transmittance and multiple scattering LUTs. Constructor only. */
   void precompute_luts()
   {
     SKY_parallel_for(0, TRANSMITTANCE_RES_Y, 4, [&](const size_t begin, const size_t end) {
@@ -455,7 +451,7 @@ class SkyLutCache {
   }
 
  private:
-  /* Each snapshot is ~32 KiB, so a small bound is cheap while covering the sky map LRU. */
+  /* Each snapshot is ~320 KiB (256x64 transmittance + 64x64 MS LUTs, ~2.5 MiB for 8). */
   static constexpr size_t CAPACITY = 8;
 
   struct Key {
@@ -623,11 +619,11 @@ void SKY_multiple_scattering_precompute_sun(float sun_elevation,
   const float inv_solid_angle = 1.0f / solid_angle;
   const float normalized_altitude = altitude * INV_ATMOSPHERE_THICKNESS;
 
-  /* Sample cached transmittance LUT instead of re-running ray marching for the sun disc. */
+  /* Ray march transmittance directly for the two disc pixels instead of using the LUT. */
   auto get_sun_xyz = [&](const float elevation) {
     const float sun_zenith_cos_angle = cosf(M_PI_2_F - elevation);
-    const float4 transmittance_to_sun = sms->lookup_sun_transmittance(sun_zenith_cos_angle,
-                                                                      normalized_altitude);
+    const float4 transmittance_to_sun = sms->sun_transmittance(sun_zenith_cos_angle,
+                                                               normalized_altitude);
     const float4 spectrum = SUN_SPECTRAL_IRRADIANCE * transmittance_to_sun * inv_solid_angle;
     return spectral_to_xyz(spectrum);
   };
