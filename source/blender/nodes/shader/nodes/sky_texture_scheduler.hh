@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -48,6 +49,47 @@ struct SkyTextureCacheKey {
            parameters == other.parameters;
   }
 };
+
+/**
+ * Stateless normalization (deadband) of map key parameters.
+ *
+ * Only applied to parameters that select the precomputed map texture and its LUT snapshot
+ * (map sun elevation and atmosphere densities). Never applied to the logical clock or to the
+ * Sun position/direction used by the disc and shaders. Applying it to the values fed to the
+ * compute functions (not just to cache lookup) guarantees key, map pixels and LUT snapshot
+ * all derive from the exact same floats.
+ */
+struct SkyMapKeyQuantization {
+  float elevation_step_rad = 0.0f;
+  float density_rel_step = 0.0f;
+};
+
+inline float sky_quantize_angle(const float value, const float step)
+{
+  if (step <= 0.0f) {
+    return value;
+  }
+  return roundf(value / step) * step;
+}
+
+/* Geometric relative grid: ratio between adjacent grid points is (1 + rel_step); 0 maps to 0. */
+inline float sky_quantize_density(const float density, const float rel_step)
+{
+  if (rel_step <= 0.0f || density <= 0.0f) {
+    return density;
+  }
+  const float log_ratio = logf(1.0f + rel_step);
+  const float k = roundf(logf(density) / log_ratio);
+  return expf(k * log_ratio);
+}
+
+inline void normalize_sky_map_key(SkyTextureCacheKey &key, const SkyMapKeyQuantization &quant)
+{
+  key.parameters[0] = sky_quantize_angle(key.parameters[0], quant.elevation_step_rad);
+  for (int i = 2; i <= 4; i++) {
+    key.parameters[i] = sky_quantize_density(key.parameters[i], quant.density_rel_step);
+  }
+}
 
 struct SkyConsumerId {
   uint32_t owner = 0;

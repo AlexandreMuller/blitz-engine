@@ -145,6 +145,27 @@ static SkyTextureScheduler &sky_texture_scheduler()
   return scheduler;
 }
 
+/* Approved normalization for game Sky Texture maps: 0.1 deg map elevation step and 3% relative
+ * density step. Passes the human-approved HDR thresholds on the reference matrix (report §10).
+ * Game-only (async path enabled by KX_Scene): DCC viewport keeps exact keys. Opt-out via
+ * BGE_SKY_KEY_QUANT=0. Never normalizes logical clock, disc elevation or shader sun_rotation. */
+static SkyMapKeyQuantization sky_game_key_quantization()
+{
+  static const bool disabled = []() {
+    const char *env = std::getenv("BGE_SKY_KEY_QUANT");
+    if (env == nullptr) {
+      return false;
+    }
+    return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N');
+  }();
+  SkyMapKeyQuantization quant;
+  if (!disabled) {
+    quant.elevation_step_rad = 0.0017453292f; /* 0.1 deg in radians. */
+    quant.density_rel_step = 0.03f;
+  }
+  return quant;
+}
+
 static SkyTextureCacheResult sky_texture_cache_acquire(const SkyConsumerId &consumer,
                                                        const SkyTextureCacheKey &key)
 {
@@ -432,11 +453,18 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
   float pixel_top[3];
   sky_simplify_elevation_rotation(sun_elevation, sun_rotation);
   /* Rotation, Sun-disc settings, and intensity are shader parameters, not sky-map inputs. */
-  const SkyTextureCacheKey cache_key = {
+  SkyTextureCacheKey cache_key = {
       int(tex->sky_model),
       GPU_SKY_WIDTH,
       GPU_SKY_HEIGHT,
       {sun_elevation, tex->altitude, tex->air_density, tex->aerosol_density, tex->ozone_density}};
+  if (SKY_sky_map_async_enabled()) {
+    /* Values fed into sky_texture_map_compute and into precompute_sun (via actual_key below) are
+     * already normalized here, so the map key, map pixels and SkyLutCache key use identical floats.
+     * precompute_sun below still gets continuous sun_elevation for disc position and ray-marches
+     * transmittance with exact current densities (no LUT dependency). */
+    normalize_sky_map_key(cache_key, sky_game_key_quantization());
+  }
   const auto map_precompute_start = std::chrono::steady_clock::now();
   SkyConsumerId consumer_id;
   consumer_id.owner = node->runtime->shader_source_owner_uid;
@@ -550,7 +578,8 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
                       std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - map_result.requested_at)
                           .count(),
-                      map_result.map_generation_id);
+                      map_result.map_generation_id,
+                      &consumer_id);
   }
   if (profile_sky_precompute) {
     const auto upload_end = std::chrono::steady_clock::now();
