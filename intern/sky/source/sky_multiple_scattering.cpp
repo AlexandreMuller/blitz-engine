@@ -132,14 +132,54 @@ inline float3 spectral_to_xyz(const float4 L)
          SPECTRAL_XYZ[3] * L[3];
 }
 
+inline float4 compute_atmosphere_collision_extinction(const float altitude,
+                                                      const float air_density,
+                                                      const float aerosol_density,
+                                                      const float ozone_density)
+{
+  const float local_aerosol_density = get_aerosol_density(altitude) * aerosol_density;
+  const float4 aerosol_absorption = AEROSOL_ABSORPTION_CROSS_SECTION * local_aerosol_density;
+  const float4 aerosol_scattering = AEROSOL_SCATTERING_CROSS_SECTION * local_aerosol_density;
+  const float4 molecular_absorption = get_molecular_absorption_coefficient(altitude) * ozone_density;
+  const float4 molecular_scattering = get_molecular_scattering_coefficient(altitude) * air_density;
+  return aerosol_absorption + aerosol_scattering + molecular_absorption + molecular_scattering;
+}
+
+inline float4 ray_march_sun_transmittance(const float air_density,
+                                         const float aerosol_density,
+                                         const float ozone_density,
+                                         const float cos_theta,
+                                         const float normalized_altitude,
+                                         const int steps)
+{
+  const float3 sun_dir = sun_direction(cos_theta);
+  const float r0 = mix(EARTH_RADIUS, ATMOSPHERE_RADIUS, normalized_altitude);
+  const float3 ray_origin = make_float3(0.0f, 0.0f, r0);
+  const float t_d = ray_sphere_intersection(ray_origin, sun_dir, ATMOSPHERE_RADIUS);
+  const float t_step = t_d / float(steps);
+  const float r0_sq = r0 * r0;
+  const float two_r0_sz = 2.0f * r0 * sun_dir.z;
+
+  float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int step = 0; step < steps; step++) {
+    const float t = (step + 0.5f) * t_step;
+    const float dist = sqrtf(t * t + two_r0_sz * t + r0_sq);
+    const float altitude = fmaxf(dist - EARTH_RADIUS, 0.0f);
+    const float4 extinction = compute_atmosphere_collision_extinction(
+        altitude, air_density, aerosol_density, ozone_density);
+    result += extinction * t_step;
+  }
+  return fast_exp4(-result);
+}
+
 /**
  * Precomputed atmospheric data (transmittance and multiple scattering LUTs) for one exact set of
  * atmosphere densities.
  *
  * The object is immutable after construction: the LUTs are computed in the constructor and every
  * public method is const, so a published snapshot can be read concurrently from any thread (sky
- * map worker, main thread Sun disc evaluation, Cycles) without synchronization. A change of
- * densities never mutates a snapshot, it creates a new one (see #SkyLutCache).
+ * map worker and Cycles) without synchronization. A change of densities never mutates a snapshot,
+ * it creates a new one (see #SkyLutCache).
  */
 class SkyMultipleScattering {
  public:
@@ -159,31 +199,8 @@ class SkyMultipleScattering {
                            const float normalized_altitude,
                            const int steps = TRANSMITTANCE_STEPS) const
   {
-    const float3 sun_dir = sun_direction(cos_theta);
-    const float r0 = mix(EARTH_RADIUS, ATMOSPHERE_RADIUS, normalized_altitude);
-    const float3 ray_origin = make_float3(0.0f, 0.0f, r0);
-    const float t_d = ray_sphere_intersection(ray_origin, sun_dir, ATMOSPHERE_RADIUS);
-    const float t_step = t_d / float(steps);
-    const float r0_sq = r0 * r0;
-    const float two_r0_sz = 2.0f * r0 * sun_dir.z;
-
-    float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int step = 0; step < steps; step++) {
-      const float t = (step + 0.5f) * t_step;
-      const float dist = sqrtf(t * t + two_r0_sz * t + r0_sq);
-      const float altitude = fmaxf(dist - EARTH_RADIUS, 0.0f);
-      float4 aerosol_absorption, aerosol_scattering, molecular_absorption, molecular_scattering;
-      get_atmosphere_collision_coefficients(altitude,
-                                            aerosol_absorption,
-                                            aerosol_scattering,
-                                            molecular_absorption,
-                                            molecular_scattering);
-      const float4 extinction = aerosol_absorption + aerosol_scattering + molecular_absorption +
-                                molecular_scattering;
-      result += extinction * t_step;
-    }
-
-    return fast_exp4(-result);
+    return ray_march_sun_transmittance(
+        air_density, aerosol_density, ozone_density, cos_theta, normalized_altitude, steps);
   }
 
   /* Compute in-scattered radiance using quadratic step distribution and precomputed MS LUT. */
@@ -248,12 +265,6 @@ class SkyMultipleScattering {
     }
 
     return L_inscattering;
-  }
-
-  /* Sun-disc transmittance by direct ray marching (avoids LUT interpolation error). */
-  float4 sun_transmittance(const float cos_theta, const float normalized_altitude) const
-  {
-    return get_transmittance(cos_theta, normalized_altitude, SUN_TRANSMITTANCE_STEPS);
   }
 
  private:
@@ -607,11 +618,6 @@ void SKY_multiple_scattering_precompute_sun(float sun_elevation,
                                             float r_pixel_bottom[3],
                                             float r_pixel_top[3])
 {
-  /* Same snapshot (by exact densities) the sky map of this generation was computed from: a hit
-   * in the cache, or a wait for the in-flight build, never a second build of the same LUT. */
-  const SkyLutCache::Snapshot sms = sky_lut_cache().acquire(
-      air_density, aerosol_density, ozone_density);
-
   /* Clamp altitude to avoid numerical issues. */
   altitude = clamp(altitude, 1.0f, 99999.0f) * 0.001f;
   const float half_angular = angular_diameter * 0.5f;
@@ -619,11 +625,16 @@ void SKY_multiple_scattering_precompute_sun(float sun_elevation,
   const float inv_solid_angle = 1.0f / solid_angle;
   const float normalized_altitude = altitude * INV_ATMOSPHERE_THICKNESS;
 
-  /* Ray march transmittance directly for the two disc pixels instead of using the LUT. */
+  /* Direct ray marching with the current (unquantized) parameters: the disc no longer reads the
+   * transmittance LUT, so it neither touches SkyLutCache nor depends on a LUT snapshot. */
   auto get_sun_xyz = [&](const float elevation) {
     const float sun_zenith_cos_angle = cosf(M_PI_2_F - elevation);
-    const float4 transmittance_to_sun = sms->sun_transmittance(sun_zenith_cos_angle,
-                                                               normalized_altitude);
+    const float4 transmittance_to_sun = ray_march_sun_transmittance(air_density,
+                                                                    aerosol_density,
+                                                                    ozone_density,
+                                                                    sun_zenith_cos_angle,
+                                                                    normalized_altitude,
+                                                                    SUN_TRANSMITTANCE_STEPS);
     const float4 spectrum = SUN_SPECTRAL_IRRADIANCE * transmittance_to_sun * inv_solid_angle;
     return spectral_to_xyz(spectrum);
   };
