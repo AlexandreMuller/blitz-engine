@@ -989,6 +989,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
               sub.specialize_constant(sh, "use_transmission", use_transmission);
               sub.specialize_constant(sh, "shadow_ray_count", &shadow_scene.ray_count);
               sub.specialize_constant(sh, "shadow_ray_step_count", &shadow_scene.step_count);
+              sub.specialize_constant(sh,
+                                      "use_shadow_visibility",
+                                      use_shadow_denoise_ && inst_.shadows.enabled());
             };
         /* Submit the more costly ones first to avoid long tail in occupancy.
          * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
@@ -999,6 +1002,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
           set_specialization_constants(sub, sh, false);
           sub.shader_set(sh);
           sub.bind_image("direct_radiance_imgs", &direct_radiance_txs_);
+          sub.bind_image("shadow_visibility_img", &shadow_visibility_tx_);
           sub.bind_image("indirect_radiance_1_img", &indirect_result_.closures[0]);
           sub.bind_image("indirect_radiance_2_img", &indirect_result_.closures[1]);
           sub.bind_image("indirect_radiance_3_img", &indirect_result_.closures[2]);
@@ -1237,6 +1241,13 @@ gpu::Texture *DeferredLayer::render(View &render_view,
       indirect_result_ = inst_.raytracing.alloc_dummy(rt_buffer);
     }
 
+    if (use_shadow_denoise_ && inst_.shadows.enabled()) {
+      /* R8 shadow visibility target for the penumbra tile mask. Cleared to 1 (fully lit) so
+       * pixels rejected by the stencil test never produce stale background values. */
+      shadow_visibility_tx_.ensure_2d(gpu::TextureFormat::UNORM_8, extent, usage_rw);
+      shadow_visibility_tx_.clear(float4(1.0f));
+    }
+
     GPU_framebuffer_bind(combined_fb);
     {
       GPUPerfPassLabel _perf_pass("df.eval_light");
@@ -1248,18 +1259,14 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
 
   /* UPBGE: SVGF-lite shadow denoising, between the light evaluation and the combine pass.
-   * The temporal pass reprojects and accumulates the direct radiance and its luminance
-   * moments into a persistent history (independent from TAA). The a-trous passes then filter
-   * the accumulated signal with 4 variance-guided iterations (strides 1/2/4/8) and the last
-   * one writes the result back into the direct radiance buffers read by the combine pass.
-   * The passes are built here, after the pool texture acquisition, so the denoiser also runs
-   * on the first frame (the moments fallback in the temporal pass keeps the spatial filter
-   * active even with no valid history). */
+   * A noisy tile mask is reduced from the shadow visibility written during light evaluation
+   * and dilated by one 8x8 tile into a single compacted tile set D1 (+ mask texture) shared
+   * by temporal and a-trous via indirect dispatch. Because every pixel of a noisy tile lies
+   * at least 8px inside D1 and max a-trous stride is 8px, every tap of noisy pixels reads
+   * freshly written buffers, and the whole halo D1 receives the filtered radiance instead of
+   * leaving raw 1-spp seams next to noisy tiles. Clean tiles outside D1 are never dispatched. */
   {
     DRWGameProfileTimer _profile_denoise(profile_game, profile.t_df_denoise);
-    /* UPBGE Fase 3b: o denoiser reprojeta o histórico de radiância direta usando a
-     * profundidade do prepass e o velocity buffer. Com sombras desligadas ele não tem
-     * sinal — rodar seria desperdiçar ~1 ms de GPU e submissão por frame. */
     denoise_synced_ = use_shadow_denoise_ && inst_.shadows.enabled();
     if (denoise_synced_) {
       RenderBuffers &rbuffers = inst_.render_buffers;
@@ -1274,11 +1281,11 @@ gpu::Texture *DeferredLayer::render(View &render_view,
       bool recreated = false;
       for (int i = 0; i < 2; i++) {
         recreated |= shadow_history_txs_[i].ensure_2d_array(
-            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, 3, history_usage);
+            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, closure_count, history_usage);
         recreated |= shadow_history_moments_txs_[i].ensure_2d_array(
-            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, 3, history_usage);
+            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, closure_count, history_usage);
         recreated |= shadow_atrous_scratch_txs_[i].ensure_2d_array(
-            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, 3, history_usage);
+            gpu::TextureFormat::SFLOAT_16_16_16_16, extent, closure_count, history_usage);
       }
       if (recreated || !shadow_history_valid_) {
         /* Clear the history read this frame: alpha 0 (radiance) / length 0 (moments)
@@ -1287,14 +1294,47 @@ gpu::Texture *DeferredLayer::render(View &render_view,
         shadow_history_moments_txs_[shadow_history_index_].clear(float4(0.0f));
       }
 
-      /* Must match SHADOW_DENOISE_GROUP_SIZE in eevee_shadow_denoise.bsl.hh. */
-      shadow_denoise_dispatch_size_ = int3(math::divide_ceil(extent, int2(8)), 1);
+      /* Must match SHADOW_DENOISE_GROUP_SIZE (8) in eevee_shadow_denoise.bsl.hh. */
+      const int2 group_size(8);
+      const int2 tiles_extent = math::divide_ceil(extent, group_size);
+      const int tile_count = tiles_extent.x * tiles_extent.y;
+      shadow_denoise_classify_dispatch_size_ = int3(tiles_extent, 1);
+      /* Compact uses 8x8 threads with 1 thread per tile. */
+      shadow_denoise_compact_dispatch_size_ = int3(math::divide_ceil(tiles_extent, group_size), 1);
 
-      /* The direct radiance array only has closure_count layers, so bins beyond it alias
-       * layer 0: the shaders never fetch them (specialized by closure_count) but every
-       * declared resource must be bound. */
-      const int dr_layer_1 = (closure_count > 1) ? 1 : 0;
-      const int dr_layer_2 = (closure_count > 2) ? 2 : 0;
+      shadow_denoise_tile_mask_tx_.ensure_2d(gpu::TextureFormat::UINT_8, tiles_extent, usage_rw);
+      shadow_denoise_filter_mask_tx_.ensure_2d(gpu::TextureFormat::UINT_8, tiles_extent, usage_rw);
+      shadow_denoise_tiles_buf_.resize(ceil_to_multiple_u(uint(tile_count), 512u));
+
+      {
+        GPUTimestampScope _gpu_scope("shd.tile_classify"); // UPBGE GPU plan §5
+        PassSimple &pass = shadow_denoise_tile_classify_ps_;
+        pass.init();
+        pass.shader_set(inst_.shaders.static_shader_get(SHADOW_DENOISE_TILE_CLASSIFY));
+        pass.bind_texture("shadow_visibility_tx", &shadow_visibility_tx_);
+        pass.bind_image("out_tile_mask_img", &shadow_denoise_tile_mask_tx_);
+        pass.bind_resources(inst_.gbuffer);
+        /* Make the light evaluation visibility imageStore visible to texture fetches. */
+        pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+        pass.dispatch(&shadow_denoise_classify_dispatch_size_);
+        pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_SHADER_STORAGE);
+        inst_.manager->submit(pass, render_view);
+      }
+      {
+        GPUTimestampScope _gpu_scope("shd.tile_compact"); // UPBGE GPU plan §5
+        shadow_denoise_dispatch_buf_.clear_to_zero();
+        PassSimple &pass = shadow_denoise_tile_compact_ps_;
+        pass.init();
+        pass.shader_set(inst_.shaders.static_shader_get(SHADOW_DENOISE_TILE_COMPACT));
+        pass.bind_ssbo("dispatch_buf", &shadow_denoise_dispatch_buf_);
+        pass.bind_ssbo("tiles_buf", &shadow_denoise_tiles_buf_);
+        pass.bind_image("in_tile_mask_img", &shadow_denoise_tile_mask_tx_);
+        pass.bind_image("out_filter_mask_img", &shadow_denoise_filter_mask_tx_);
+        pass.dispatch(&shadow_denoise_compact_dispatch_size_);
+        pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND |
+                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
+        inst_.manager->submit(pass, render_view);
+      }
 
       {
         GPUTimestampScope _gpu_scope("shd.temporal"); // UPBGE GPU plan §5
@@ -1302,13 +1342,14 @@ gpu::Texture *DeferredLayer::render(View &render_view,
         pass.init();
         gpu::Shader *sh = inst_.shaders.static_shader_get(SHADOW_DENOISE_TEMPORAL);
         pass.specialize_constant(sh, "closure_count", closure_count);
+        pass.specialize_constant(sh,
+                                 "light_dir_jitter",
+                                 bool(inst_.shadows.get_data().use_jitter) &&
+                                     inst_.lights.has_jittered_lights());
         pass.shader_set(sh);
-        /* UPBGE: Upstream merged the 3 direct radiance textures into a single array texture.
-         * Create per-layer 2D views for the denoise passes. */
-        direct_radiance_txs_.ensure_layer_views();
-        pass.bind_texture("direct_radiance_1_tx", direct_radiance_txs_.layer_view(0));
-        pass.bind_texture("direct_radiance_2_tx", direct_radiance_txs_.layer_view(dr_layer_1));
-        pass.bind_texture("direct_radiance_3_tx", direct_radiance_txs_.layer_view(dr_layer_2));
+        /* Bind the full array (fetched by bin layer). Per-layer 2D views via layer_view()
+         * read as 0 with usampler2D on OpenGL; array binding works on both backends. */
+        pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);
         pass.bind_texture("depth_tx", &rbuffers.depth_tx);
         pass.bind_texture("vector_tx", &rbuffers.vector_tx);
         pass.bind_texture("history_tx", &shadow_history_txs_[shadow_history_index_]);
@@ -1317,21 +1358,20 @@ gpu::Texture *DeferredLayer::render(View &render_view,
         pass.bind_image("out_history_img", &shadow_history_txs_[shadow_history_index_ ^ 1]);
         pass.bind_image("out_history_moments_img",
                         &shadow_history_moments_txs_[shadow_history_index_ ^ 1]);
+        pass.bind_ssbo("tiles_coord_buf", &shadow_denoise_tiles_buf_);
         pass.bind_ubo("camera_prev", &(*velocity.camera_steps[STEP_PREVIOUS]));
         pass.bind_ubo("camera_curr", &(*velocity.camera_steps[STEP_CURRENT]));
         pass.bind_ubo("camera_next", &(*velocity.camera_steps[step_next]));
         pass.bind_resources(inst_.gbuffer);
-        /* Make the light evaluation image writes visible to the texture fetches. */
-        pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
-        pass.dispatch(&shadow_denoise_dispatch_size_);
+        pass.dispatch(shadow_denoise_dispatch_buf_);
         pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
         inst_.manager->submit(pass, render_view);
       }
-      /* A-trous iterations, ping-ponging through the scratch buffers. The first reads the
-       * temporally accumulated radiance + moments; the last writes the direct radiance
-       * buffers; the intermediate ones read and write the scratch buffers. The count is a
-       * quality/performance knob (Entrega 4, GPU plan §6.3); files saved before the DNA
-       * field read 0 and keep the default of 4. */
+      /* A-trous iterations over the same dilated D1 tile list, ping-ponging through the
+       * scratch buffers. The first reads the temporally accumulated radiance + moments; the
+       * last writes the direct radiance buffers; the intermediate ones read and write the
+       * scratch buffers. The count is a quality/performance knob (Entrega 4, GPU plan §6.3);
+       * files saved before the DNA field read 0 and keep the default of 4. */
       int atrous_iterations = inst_.scene->eevee.shadow_denoise_atrous_iterations;
       atrous_iterations = (atrous_iterations <= 0) ? 4 : min_ii(atrous_iterations, 4);
       for (int i = 0; i < atrous_iterations; i++) {
@@ -1353,12 +1393,12 @@ gpu::Texture *DeferredLayer::render(View &render_view,
         pass.bind_texture("in_moments_tx",
                           &shadow_history_moments_txs_[shadow_history_index_ ^ 1]);
         pass.bind_texture("depth_tx", &rbuffers.depth_tx);
-        pass.bind_image("direct_radiance_1_img", direct_radiance_txs_.layer_view(0));
-        pass.bind_image("direct_radiance_2_img", direct_radiance_txs_.layer_view(dr_layer_1));
-        pass.bind_image("direct_radiance_3_img", direct_radiance_txs_.layer_view(dr_layer_2));
+        pass.bind_image("direct_radiance_img", &direct_radiance_txs_);
         pass.bind_image("out_scratch_img", &shadow_atrous_scratch_txs_[i & 1]);
+        pass.bind_image("in_tile_mask_img", &shadow_denoise_filter_mask_tx_);
+        pass.bind_ssbo("tiles_coord_buf", &shadow_denoise_tiles_buf_);
         pass.bind_resources(inst_.gbuffer);
-        pass.dispatch(&shadow_denoise_dispatch_size_);
+        pass.dispatch(shadow_denoise_dispatch_buf_);
         /* Make each iteration's writes visible to the next one's fetches. */
         pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
         inst_.manager->submit(pass, render_view);
