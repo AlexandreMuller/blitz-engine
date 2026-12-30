@@ -10,17 +10,19 @@
 > **Corrigido em 2026-12-08:** a corrida de dados da LUT (cache global mutável) foi substituída por
 > snapshots imutáveis em cache single-flight (§2.2/§4.2); o disco usa a atmosfera do mapa apresentado;
 > o código morto de Sky-View e o backup com espaço no nome foram removidos.
-> **Erro HDR medido em 2026-12-08 (passo 1):** a configuração de produção reprovava os limiares
-> propostos (média até 0,52 stop, p99,9 3,2 stops, disco até 4,8 stops no sol baixo); causa dominante
-> era a LUT 64×16, seguida de ozônio tent e `exp(-h/8)`. **Correção de base aplicada em 2026-12-29**
-> (relatório §9): ozônio log-normal e `powf` restaurados, disco por ray marching direto de 64 passos,
-> LUT de transmitância 256×64 linear, passos 32/32 e MS LUT 64×64. Na remedição re-medida, disco ficou
-> **0,000 stop** e o mapa contra a convergida ficou no piso de quadratura da referência 64/64 (média
-> 0,194, p99 0,405 contra 0,202/0,435 da própria referência 64/64 contra a convergida). Mesmo assim a
-> produção ainda reprova os limiares numéricos propostos (0,02/0,10), que são mais apertados que esse
-> piso: **limiares seguem sem aprovação humana** e a histerese na key/LUT **continua bloqueada**.
-> **Lacunas imediatas:** aprovação humana dos limiares + revisão visual HDR, idade apresentada na GPU,
-> normalização/histerese na key (após o gate) e teto de 500 ms.
+> **Erro HDR e limiares (atualizado 2026-12-29):** após correção de base (relatório §9: ozônio
+> log-normal, `powf`, LUT 256×64, passos 32/32, MS 64×64 e disco por ray marching de 64 passos), os
+> limiares foram **aprovados por humano** em 2026-12-29 ancorados na convergida 256/512 e no piso de
+> quadratura: média ≤ 0,25, p99 ≤ 0,50, p99,9 ≤ 0,50, croma p99 ≤ 0,02, disco ≤ 0,10 stop / croma 0,005
+> (relatório §10.1). A normalização da key do mapa e dos valores da LUT (elevação de mapa 0,1°, densidades
+> grade geométrica de 3%; altitude e posição lógica do Sol intactas) foi aplicada **só no caminho de jogo**
+> (`SKY_sky_map_async_enabled()`; DCC usa keys exatas; opt-out `BGE_SKY_KEY_QUANT=0`) e a produção passa
+> nos limiares aprovados tanto contra ref 64/64 quanto contra a convergida (relatório §10.3). O disco passou
+> a integrar transmitância direto sem ler LUT nem `SkyLutCache`. Com dois nós, a idade do primeiro pedido
+> até o primeiro swap com mapa exato mediu ≤ 389,5 ms (< 500 ms) em 6/6 execuções de matriz.
+> **Ainda pendente nos gates:** metas de frametime do §1 no estresse rápido `all` (p95 ~40 ms, p99 ~75 ms;
+> a normalização de key sozinha teve efeito neutro — ver árvore de decisão), revisão visual humana de
+> sequências HDR, memória RSS de processo/outro backend/Worlds distintos e alvo `blender_test` oficial.
 > Consulte [RESULTADOS_SKY_TEXTURE_FASE0.md](RESULTADOS_SKY_TEXTURE_FASE0.md).
 > **Escopo inicial:** World com Sky Texture de espalhamento simples ou múltiplo, EEVEE e
 > runtime UPBGE/Blitz; priorizar Vulkan sem presumir que os demais backends funcionem.
@@ -99,11 +101,11 @@ agendado por consumidor e publicado na thread principal, com estado por World:
 |---|---|---|
 | Agendador por consumidor | [`sky_texture_scheduler.hh`](../source/blender/nodes/shader/nodes/sky_texture_scheduler.hh) | Fila, relógio de staleness, fallback e single-flight por `SkyConsumerId`; cache exato LRU (4); worker único; `Config{sync_deadline=250 ms, TTL=5 s, capacidade=16}`. |
 | Estado por World | [`sky_map_cache_state.cpp`](../intern/sky/source/sky_map_cache_state.cpp) e [`sky_nishita.h`](../intern/sky/include/sky_nishita.h) | Geração, relógio pendente (mais antigo entre consumidores do owner), época e fluxo `acquire/release`; constantes `MAX_STALENESS_MS=500`, `SYNC_MARGIN_MS=250`, `DEADLINE_RETRY_MS=100`. |
-| Integração do nó | [`node_shader_tex_sky.cc`](../source/blender/nodes/shader/nodes/node_shader_tex_sky.cc) | `sky_texture_map_compute` (worker), `sky_texture_cache_acquire`, montagem da key e `precompute_sun` no `gpu_fn`; trace opt-in. |
+| Integração do nó | [`node_shader_tex_sky.cc`](../source/blender/nodes/shader/nodes/node_shader_tex_sky.cc) | `sky_texture_map_compute` (worker), `sky_texture_cache_acquire`, montagem da key + `normalize_sky_map_key` no caminho de jogo (`BGE_SKY_KEY_QUANT=0` desliga) e `precompute_sun` com `sun_elevation` contínuo no `gpu_fn`; trace opt-in. |
 | Propagação no player | [`KX_Scene.cpp`](../source/gameengine/Ketsji/KX_Scene.cpp) | Detecta tags de shading do World/node tree, observa geração/pendência do World e invalida no teardown; `eevee_view.cc` mede `world_probe_capture`. |
-| LUT/ray marching | [`sky_multiple_scattering.cpp`](../intern/sky/source/sky_multiple_scattering.cpp) | `SkyMultipleScattering` é um snapshot **imutável** (transmitância 256×64 linear, multiescatering 64×64, calculados no construtor; passos 32/32 com amostras quadráticas no mapa; ozônio log-normal e perfil molecular `powf`; ~320 KiB por snapshot). O disco faz ray marching direto de 64 passos (`sun_transmittance`) usando as densidades do snapshot do mapa publicado. `SkyLutCache` (8 entradas, chave = bits exatos das densidades, single-flight, mutex) entrega `shared_ptr<const>` ao mapa, ao disco e ao Cycles. |
+| LUT/ray marching | [`sky_multiple_scattering.cpp`](../intern/sky/source/sky_multiple_scattering.cpp) | `SkyMultipleScattering` é um snapshot **imutável** (transmitância 256×64 linear, multiescatering 64×64, calculados no construtor; passos 32/32 com amostras quadráticas no mapa; ozônio log-normal e perfil molecular `powf`; ~320 KiB por snapshot). O disco faz ray marching direto de 64 passos (`ray_march_sun_transmittance`) com densidades e elevação contínuas exatas atuais, sem ler LUT nem chamar `SkyLutCache`. `SkyLutCache` (8 entradas, chave = bits exatos das densidades recebidas, single-flight, mutex) entrega `shared_ptr<const>` ao mapa e a Cycles. |
 | Erro HDR | [`sky_hdr_error_tests.cc`](../source/blender/nodes/intern/sky_hdr_error_tests.cc), [`summarize_hdr_error.py`](../tests/python/sky/summarize_hdr_error.py) | Ablação por aproximação contra a referência 64/64 e contra solução convergida 256/512; 108 cenários; `sky_hdr_error.production_matches_runtime` sempre roda e `sky_hdr_error.report` grava JSON só com `BGE_SKY_HDR_REPORT` (ex.: em `areatest_tmp/sky_hdr/`; não commitar JSON de ~5 MB). |
-| Testes | [`sky_texture_scheduler_tests.cc`](../source/blender/nodes/intern/sky_texture_scheduler_tests.cc), [`sky_lut_cache_tests.cc`](../source/blender/nodes/intern/sky_lut_cache_tests.cc), [`tests/python/sky/`](../tests/python/sky) | 12 GTests do agendador, 3 GTests de concorrência da LUT, 85 testes Python, verificador de trace e fixtures multi-nó/grupo. |
+| Testes | [`sky_texture_scheduler_tests.cc`](../source/blender/nodes/intern/sky_texture_scheduler_tests.cc), [`sky_hdr_error_tests.cc`](../source/blender/nodes/intern/sky_hdr_error_tests.cc), [`tests/python/sky/`](../tests/python/sky) | Presentes no repo nesta revisão: 4 GTests `SkyKeyNormalization.*` e 2 GTests `sky_hdr_error.*` (ambos compilados e rodados via runner standalone MSVC/GTest). `summarize_hdr_error.py`, `analyze_presented_age.py`, `game_sky_multi_tick.py` e `make_multi_sky_fixture.py` recriados (bytecode conferido). As suítes históricas `sky_lut_cache_tests.cc` (3 testes) e os 12 testes antigos de agendador **não** estavam no histórico/disco (só restavam `.pyc` parciais em `tests/python/sky/__pycache__/`). |
 
 Correções aplicadas em 2026-12-08 aos pontos levantados na revisão do código:
 
@@ -304,10 +306,17 @@ apresentação GPU e a correção de concorrência abaixo; não declarar adoçã
 - ~~**Disco acoplado ao rebuild de LUT.**~~ **[RESOLVIDO 2026-12-08]** O disco usa o snapshot da
   atmosfera do mapa publicado (`actual_key`), sem rebuild. Falta validar visualmente o disco com
   mapa stale (elevação corrente, densidades da geração publicada).
-- **Normalização de key vs. histerese.** A key e a LUT agora comparam `float` exato (o eps
-  `1e-6` foi removido, ficando consistentes); os limiares de elevação/densidade precisam ser aplicados **na key e na LUT** para gerar
-  hits, nunca no relógio/posição lógica. Sem isso, o ciclo contínuo continua sempre em miss.
-- **500 ms não aprovado.** Dois nós ainda medem 513–548 ms e o p99 de `all` piorou (~145→172 ms).
+- **Normalização de key vs. histerese [APLICADA NO JOGO EM 2026-12-29, relatório §10]:** a key do mapa usa
+  `float` exato e agora também normalizada (`normalize_sky_map_key`, 0,1°/3%) quando
+  `SKY_sky_map_async_enabled()`. Os **valores** normalizados alimentam mapa e LUT (`SkyLutCache` chaveia os
+  mesmos bits), nunca relógio/posição lógica/`sun_rotation`/disco. Resultado: passa nos limiares HDR
+  aprovados, mas em `all` rápido os misses/rebuilds continuam (árvore de decisão item 3 permanece aberta
+  para orçamento de frametime).
+- **500 ms: medido e aprovado em janela CPU-pós-swap (2026-12-29, relatório §10.6), com ressalvas.** Em 6/6
+  execuções de matriz de dois nós (mais 2 iniciais), o intervalo do primeiro pedido lógico ao primeiro swap
+  com mapa exato ficou entre 372,4 e 389,5 ms e não houve mensagem de limite excedido nem falha em
+  `--expect-independent`. Limitação: timestamp CPU após `SwapBuffers` (sem fotão/scanout, sem outro backend).
+  O p99 de `all` no benchmark 900-frame ficou ~75 ms (meta de §1 ainda não fechada).
   Falta idade apresentada na GPU, validação HDR, hook de undo/remoção e Worlds/cenas distintos.
 - ~~**Código morto de Sky-View.**~~ **[REMOVIDO 2026-12-08]** Função, jitter/TAA e `update_stride`
   eliminados; backup `intern/sky/source/. sky_multiple_scattering.cpp` apagado.
@@ -468,13 +477,32 @@ Cycles); (e) idade **apresentada** por consumidor ≤ 500 ms, inclusive com dois
 o relógio lógico; (f) erro HDR quantificado e aprovado na seção 6.3. Enquanto (d) e (f) não forem
 satisfeitos, a adoção default permanece **opt-in**.
 
+Status de (a)–(f) em 2026-12-29 (relatório §10): **(f) atendido nos limiares aprovados** (humanos aprovaram
+0,25/0,50/0,50/0,02 e disco 0,10/0,005; produção passa e GTest verifica); **(e) atendido na janela medida**
+(3+3 repetições de dois nós, máx. 389,5 ms do pedido até swap com mapa exato, ressalva CPU-pós-swap); (a)
+estático p95 10,33 → 10,29 ms (sem regressão); (b) `sun_rotation` p95 ~14,7 ms na janela de 900 frames
+(acima da banda histórica 12–13 ms de 3600 frames; p99 ~16,8–17,4 ms, ressalva de janela/amostra); (c) custo
+estático conhecido (~2,5 MiB LRU de LUT + 8 MiB LRU de mapas + 320 KiB por snapshot), mas **RSS de processo
+não medido**; (d) sem TSan/Cycles real re-executados nesta rodada e `precompute_sun` agora nem toca
+`SkyLutCache` (reduz superfície de corrida do disco). Como (b), (c), (d) e metas de §1 em `all` ainda têm
+pendências, adoção default do pacote Fase 2 continua **opt-in** / gate aberto.
+
 **Árvore de decisão para o custo contínuo de elevação/densidades:**
 
 1. Medir erro HDR das aproximações atuais contra a referência sem cache/quantização.
 2. Se o erro couber no orçamento visual, introduzir histerese/quantização **na key e na LUT** para
-   elevação e densidades e re-medir hits/p95.
+   elevação e densidades e re-medir hits/p95. **[EXECUTADO 2026-12-29 — relatório §10]** Aplicada
+   normalização stateless de 0,1° na elevação de mapa e 3% nas densidades nos valores da key e da LUT
+   (só jogo). Passou nos limiares HDR aprovados; em `all` rápido o efeito em p95/p99 foi neutro e os
+   rebuilds de material continuaram (~596), porque escritas RNA invalidam material independentemente
+   do hit de key e o passo de elevação aprovado é menor que o deslocamento angular por tick.
 3. Se ainda houver misses caros, avaliar interpolação de LUTs vizinhas (armazenamento e erro
-   medidos) ou cache de LUTs por densidades quantizadas.
+   medidos) ou cache de LUTs por densidades quantizadas. Cache de LUTs por densidades quantizadas já está
+   ativo implicitamente via `SkyLutCache` (densidades normalizadas na key). **Próximo passo condicional**
+   se o alvo continuar sendo reduzir `all`/`air_density` sintéticos para as metas do §1: avaliar redução de
+   invalidação/rebuild de material por escrita (item 1 do §4.2 — ex.: separar uniformes/disco/probe do
+   rebuild de textura) **ou** interpolação entre mapas/estados vizinhos com blend em espaço linear HDR e
+   erro medido nos limiares já aprovados; medir custo de memória (duas camadas por mapa) e ghosting.
 4. Só então avaliar compute GPU ou outro modelo atmosférico, com prova de benefício e
    compatibilidade por backend.
 5. Qualquer etapa que não demonstre ganho encerra a hipótese; não introduzir aproximação sem
@@ -565,22 +593,15 @@ visual; caminhos indisponíveis e limitações conhecidos devem estar documentad
 | Noite escura, disco abaixo do horizonte ou iluminação duplicada | Testes no horizonte; opção noturna separada e controles de luz claramente independentes. |
 | Dependência de backend ou mudanças na viewport | Escopo opt-in para jogo, testes por backend e regressão DCC antes de qualquer ampliação. |
 
-**Primeira ação recomendada (2026-12-08; passo 1 executado em 2026-12-29):** os P0 de concorrência e
-código morto foram tratados (§2.2) e o erro HDR medido. O passo **(1) correção do erro de base** foi
-aplicado e remedido após cada mudança com `sky_hdr_error.*` + `summarize_hdr_error.py` e custo de CPU
-(relatório §9): ozônio log-normal e `powf`, disco por ray marching direto (64 passos), LUT de
-transmitância 256×64 linear (não linear u²v² testada e descartada) e reavaliação de passos/MS LUT que
-levou a passos 32/32 e MS LUT 64×64. Resultado: disco 0,000 stop e mapa no piso de quadratura da
-referência 64/64 contra a convergida (média 0,194, p99 0,405). **Pendente e bloqueando (2):** os limiares
-propostos continuam sem aprovação humana (são mais apertados que o erro de quadratura da referência) e
-falta revisão visual HDR. Próximos passos, em ordem: (1-gate) **aprovação humana dos limiares** e da
-referência de comparação + A/B visual HDR de §6.3; (2) **só então** aplicar histerese/quantização na key
-e na LUT e re-medir hits/p95 (árvore de decisão da Fase 2); (3) medir idade apresentada por consumidor na
-GPU e fechar o teto de 500 ms com dois nós (incluindo o efeito do mapa 32/32 mais custoso no modo `all`);
-(4) memória/backend e Worlds/cenas distintos. O harness `sky_hdr_error` foi executado por binário GTest
-standalone linkado a `sky_multiple_scattering.cpp` real (o alvo `blender_test` completo do CMake não foi
-recompilado por depender de `bf_nodes` inteiro); rebuild incremental do Release via MSBuild
-(`bf_intern_sky`, `blender`, `blenderplayer`) passou com 0 erros/avisos e o `blender.exe` rebuildado
-renderizou 3 smokes headless EEVEE de Sky Texture múltiplo (`sun_disc=True`, sol baixo/crepúsculo/turvo)
-sem erro e com pixels finitos não pretos. Smoke do player standalone e build do target `blender_test`
-completo seguem pendentes.
+**Estado da primeira ação recomendada (atualizado em 2026-12-29, rodada 2):** o passo (1) correção de
+erro de base, a aprovação humana dos limiares, a normalização de key/LUT (passo 2) e a medição de idade
+apresentada com dois nós (parte do passo 3) **foram executados** (relatório §10). Limiares aprovados: média
+0,25, p99/p99,9 0,50, croma 0,02, disco 0,10/0,005. Produção passa contra ref 64/64 e convergida; teto de
+500 ms atingido na janela medida com dois nós (≤389,5 ms em 6/6 runs). O que **resta** dentro do plano, em
+ordem: (a) decisão de escopo do gate de frametime: se o alvo continuar sendo o estresse rápido `all` para
+bater as metas do §1 (p95 ~40 ms atual), atacar a causa medida — **rebuild de material a cada escrita RNA
+mesmo com hit de mapa** — ou avançar para interpolação de estados/mapas em HDR linear com erro e memória
+medidos; (b) revisão visual humana de sequências HDR (capturas iniciais de estado fixo já mostraram Δ médio
+0,358/255 e 0,098% >2/255); (c) memória RSS de processo, outro backend (Vulkan), Worlds/cenas distintos,
+teste de Cycles/concorrência e `blender_test` oficial; (d) fechar idade apresentada com medição GPU externa
+se se quiser além de timestamps CPU pós-swap. Não foi feito compute GPU nem interpolação de texturas.

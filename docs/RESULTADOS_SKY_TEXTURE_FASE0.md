@@ -869,3 +869,226 @@ Comandos (Git Bash, uma linha cada):
   `BGE_SKY_HDR_REPORT=K:/Blitz-Engine/blitz-engine/areatest_tmp/sky_hdr/report.json blender_test.exe --gtest_filter='sky_hdr_error.*'`
 - Resumo do JSON:
   `python tests/python/sky/summarize_hdr_error.py areatest_tmp/sky_hdr/report.json --cells`
+
+## 10. Limiares aprovados, normalização de key e idade apresentada (2026-12-29)
+
+Esta seção cobre a segunda rodada do passo 2 do plano: aprovação humana dos limiares, normalização da
+key do mapa com a mesma normalização nos valores da LUT, A/B no player e medição da idade apresentada
+com dois nós. Não implementa compute GPU nem interpolação de texturas entre mapas (passos seguintes da
+árvore de decisão da Fase 2).
+
+### 10.1 Limiares aprovados (registro explícito)
+
+O usuário aprovou os limiares em 2026-12-29 seguindo a recomendação de ancorá-los na referência
+**convergida 256/512** e no piso de quadratura da referência 64/64 (os números antigos de 08-12 —
+média 0,02, p99 0,10, croma 0,005, disco 0,05 — reprovam a própria referência 64/64 contra a
+convergida, cujo controle medido é média 0,202, p99 0,435, croma 0,0113 e disco 0,07 stops). Valores
+fixados agora em `sky_hdr_error_tests.cc` e gravados no JSON:
+
+| Limiar aprovado | média (stops) | p99 | p99,9 | croma p99 | disco (stops / croma) |
+|---|---:|---:|---:|---:|---|
+| Valor | 0,25 | 0,50 | 0,50 | 0,02 | 0,10 / 0,005 |
+
+Avaliado tanto em `variants` (contra ref 64/64) quanto em `variants_vs_converged` (contra convergida).
+`thresholds_approved_by_human` passou para `true` e o JSON preserva os valores antigos em
+`proposed_thresholds_2026_12_08`. O teste `sky_hdr_error.report` agora falha (GTest `EXPECT_TRUE`) se a
+variante `production` não passar nesses limiares em ambas as comparações. Segue recomendada revisão
+visual humana de sequências HDR (§6.3) para popping/ghosting/bandas.
+
+### 10.2 O que mudou no código
+
+- **Disco sem LUT e sem tocar em `SkyLutCache`:** a transmitância do disco usa a função pura
+  `ray_march_sun_transmittance` (64 passos, `SUN_TRANSMITTANCE_STEPS`) diretamente com as densidades e
+  a elevação **contínuas exatas atuais** em `SKY_multiple_scattering_precompute_sun`. Antes, o disco
+  ray-marchava via snapshot `sms->sun_transmittance` (que fazia `SkyLutCache::acquire` com as
+  densidades do mapa publicado). Como o disco não lê LUT de transmitância desde a etapa anterior, remover
+  o `acquire` elimina mutex, lock de cache e possíveis builds/evicções de LUT provocadas pelo disco na
+  thread principal, e impede que a quantização de densidades do mapa perturbe o brilho do disco.
+- **Normalização de key compartilhada:** `SkyMapKeyQuantization`, `sky_quantize_angle`,
+  `sky_quantize_density` e `normalize_sky_map_key` em `sky_texture_scheduler.hh` (header-only).
+  Aplicada aos **valores** da key em `node_shader_tex_sky.cc` antes de `sky_texture_cache_acquire`:
+  - `parameters[0]` (elevação usada só para construir o mapa): passo de **0,1°** (`round`);
+  - `parameters[2..4]` (densidades Air/Aerosols/Ozone): grade geométrica relativa de **3%**
+    (`exp(round(log(d)/log(1,03)) * log(1,03))`; 0 continua 0);
+  - `parameters[1]` (altitude) fica **inalterada**;
+  - `sun_elevation` lógico local (posição do disco via `sun_params`), `sun_rotation` do shader, relógio
+    e posição lógica solar **não** são quantizados.
+- **Consistência key/LUT e isolamento DCC:** como `normalize_sky_map_key` altera os valores da key e
+  `sky_texture_map_compute(key)` passa esses mesmos floats a `precompute_texture` (que chama
+  `SkyLutCache::acquire` com eles), a chave da LUT é bit-idêntica aos floats normalizados da key do
+  mapa. O mapa `SkyLutCache` não faz arredondamento próprio para chaves externas (evita snapshot
+  construído com valor diferente da chave). A normalização só ocorre quando
+  `SKY_sky_map_async_enabled()` é verdadeiro (caminho de jogo ativado por `KX_Scene`): o viewport DCC
+  não habilita async e continua com keys exatas. Opt-out em jogo por `BGE_SKY_KEY_QUANT=0` (padrão ligado
+  no caminho de jogo; adoção global da Fase 2 continua sujeita aos gates do plano).
+- **Trace opt-in de apresentação:** `gpu_submit` passou a incluir `&consumer_id` (antes `consumer_*` ia
+  zerado); `KX_KetsjiEngine.cpp` emite `BGE_SKY_FRAME_PRESENT t_ms=...` logo após `SwapBuffers()` (em
+  `SwapBuffersNow` e no ramo sem render-ahead de `EndFrame`), somente quando `BGE_SKY_PRECOMPUTE_TRACE`
+  está definido. Sem `GPU_finish`, sem readback e sem flush extra.
+
+### 10.3 Escolha dos passos de quantização medida em HDR
+
+Armadilha evitada na primeira matriz de teste: as elevações inteiras originais (60°, 30°, 10°, ...) caíam
+exatamente sobre os degraus 0,25°/0,5°/1° e tornavam a quantização no-op. A matriz passou a usar
+elevações fora da grade (`{60.13, 30.19, 10.11, 3.23, 0.19, -3.17, -6.11, -12.29, -18.13}°`) e o disco
+com parâmetros contínuos exatos. Resultados (piores células, contra ref 64/64 / contra convergida):
+
+| Passo testado | média ref / conv | p99 ref / conv | croma p99 ref / conv | Resultado |
+|---|---:|---:|---:|---|
+| Elev 0,25° só | 0,216 / 0,213 | 0,231 / 0,405 | **0,027** / **0,027** | Reprovado (croma > 0,02) |
+| Elev 0,5° + dens 3% | 0,370 / 0,351 | 0,590 / 0,588 | 0,048 / 0,044 | Reprovado |
+| Dens 3% só (elev exata) | 0,218 / 0,198 | 0,224 / 0,408 | 0,011 / 0,015 | Aprovado (mas não gera hit quando elev muda) |
+| **Elev 0,1° + dens 3% (escolhido)** | **0,218 / 0,176** | **0,225 / 0,408** | **0,010 / 0,014** | **Aprovado, margem boa** |
+| Elev 0,15° + dens 3% | 0,219 / — | 0,256 / — | 0,0194 / — | Aprovado, mas perto do limite de croma |
+
+Escolhido **0,1° / 3%** pela folga nos dois tipos de referência (0,15° deixa croma em 0,0194, perto de
+0,02). Resultado final da produção com esses passos em `final_quant_prod.json` (`sky_hdr_error.*` =
+2 testes PASSARAM):
+
+- `production` (32/32, LUT 256×64, MS 64×64, log-normal, `powf`, disco RM 64 direto, quant 0,1°/3%):
+  - contra ref 64/64: média **0,218**, p99 **0,225**, p99,9 **0,225**, croma **0,0100**, disco
+    **0,000 / 0,000** — **0/540 células e 0/108 discos fora**;
+  - contra convergida 256/512: média **0,176**, p99 **0,408**, p99,9 **0,410**, croma **0,0139**, disco
+    **0,07 / 0,002** — **aprovado**;
+  - `production_matches_runtime`: PASSOU (p99,9 < 0,01 stop e disco < 0,1% contra `SKY_*` real).
+- Controle sem quantização (`production_unquant`) também passa (ref 0,215/0,220; conv 0,199/0,405).
+- **Alternativa 12/8 + MS 32×32 com mesma quantização foi REPROVADA** pelos limiares aprovados: média
+  **0,752**, p99 **1,075**, croma **0,057** (mesmo tendo mapa de harness ~3,8× mais barato: p50 7,92 ms
+  contra 30,34 ms do 32/32). Portanto **12/8 não foi restaurado**: violaria a aprovação de qualidade.
+
+### 10.4 Custo de CPU e memória após a rodada
+
+Em `SKY_multiple_scattering_*` no binário standalone do harness (MSVC `/O2` + TBB):
+
+| Métrica | Antes da rodada de qualidade (12/8 + LUT 64×16 + tent/exp8) | Final 32/32 + quant + disco sem LUT |
+|---|---:|---:|
+| Mapa quente p50 / p95 | 5,06 / 12,13 ms | 24,48 / 28,22 ms |
+| Miss frio total (LUT+mapa, cache limpo) p50 / p95 | 5,35 / 10,13 ms | 28,69 / 35,90 ms |
+| Disco (`precompute_sun`) p50 / p95 | ~0,1 µs (LUT) | **4,7 / 8,2 µs** (ray march puro) |
+
+No player real (`BGE_SKY_PRECOMPUTE_PROFILE=1`), por rebuild de material: `map` (chamada ao scheduler)
+p50 ~0,02 ms e p95 ~0,03–0,09 ms (main thread quase nunca espera o worker); `sun` ~0,012–0,013 ms;
+`upload` (`GPU_image_sky`, cópia de 2 MiB) ~0,14–0,16 ms. Memória por snapshot `SkyLutCache` continua
+320 KiB (~2,5 MiB para 8 entradas); pixels LRU de mapas = 4 × 2 MiB = 8 MiB de CPU. Não foi medido RSS de
+processo completo.
+
+### 10.5 A/B no player: hits e intervalos (A-B-B-A pareado)
+
+Executado em `blenderplayer_bench.exe` (cópia de `blenderplayer.exe` — ver nota IFEO abaixo), fixture
+`sky_phase0_base.blend` (de `sky_phase0.blend1`), 120 warm-up + 900 frames por modo, `sky_phase0_tick.py`
+recuperado do `.blend1`. Dois pares por config intercalados (ordem OFF, ON, ON, OFF); valores = média das
+2 repetições de `tick_interval_ms`:
+
+| Modo | OFF p95 / p99 | ON p95 / p99 | OFF misses/rebuilds | ON misses/rebuilds | Comentário |
+|---|---:|---:|---:|---:|---|
+| `static` | 10,33 / 12,42 ms | 10,29 / 12,91 ms | ~1/2 rebuilds totais | ~1/2 | Igual (2 rebuilds em 900 frames) |
+| `sun_rotation` | 14,75 / 16,76 ms | 14,71 / 17,39 ms | ~2 misses (99,8% hits) | ~2 misses | Neutro (rotação já era fora da key) |
+| `sun_elevation` | 45,20 / 57,52 ms | 40,35 / 56,58 ms | 498,5 / 575 | 506 / 586 | p95 melhora modesta; p99 estatisticamente igual |
+| `air_density` | 29,07 / 33,92 ms | 29,59 / 32,91 ms | 281,5 / 1344 | 285 / 1365 | Neutro no limite do ruído |
+| `all` | 40,86 / 75,40 ms | 39,94 / 75,03 ms | 567 / 596 | 561,5 / 593 | **Quantização na key não resolveu `all`** |
+
+Leitura honesta do A/B:
+- **Por que a key quantizada quase não muda `all`?** Em `all`, o player continua marcando o nó/World via
+  RNA a cada escrita, o material é reconstruído independentemente de hit de key (`rebuilds` ≈ 596 OFF e
+  593 ON), e o consumidor passa a maior parte do tempo em `stale_fallback` (`map_acquire` na thread
+  principal fica em ~0,02 ms). Além disso, a curva sintética de `all` muda elevação a ~0,37°/tick no pico
+  (~22,5°/s a 60 fps): um passo de 0,1° é cruzado várias vezes por segundo de forma a quase toda
+  atualização ter bin diferente. Reutilizar o mesmo mapa em trajetórias rápidas exigiria passos ≥0,5° que
+  reprovaram nos limiares HDR aprovados. Este é o resultado negativo medido que a árvore de decisão da
+  Fase 2 previa como critério para avançar (interpolação de LUTs/estados ou compute GPU).
+- **Ciclo diurno com ritmo realista** (fixture nova `sky_daycycle_fixture.blend`, dt lógico fixo 1/60 s):
+  - Dia de **120 s**: p95/p99 tick OFF 37,35/58,34 ms → ON 35,0/52,4 ms (ganho modesto ~6–10% no p99).
+  - Dia de **600 s** (10 min): mesmo sem quantização, 98,3% dos rebuilds já eram hits (LRU de 4 entradas)
+    e p95/p99 OFF era **14,37/21,22 ms** (ON 14,09/23,10 ms) — ciclo lento já está em ritmo confortável.
+
+### 10.6 Idade apresentada com dois nós (teto de 500 ms)
+
+Fixture `sky_multi_fixture.blend` construída por `make_multi_sky_fixture.py` (reconstruído de `.pyc`
+com bytecode `co_code` e constantes idênticos, verificado com Python 3.11) e `game_sky_multi_tick.py`
+(idem). Player com `BGE_SKY_PRECOMPUTE_TRACE=1`. Novo analisador `tests/python/sky/analyze_presented_age.py`
+(sem `bpy`, stdlib): para cada consumidor acompanha o último `gpu_submit` (geração ligada no material e
+flag `stale_fallback` vs `exact_map`) e cruza com cada `BGE_SKY_FRAME_PRESENT` (ordem garantida: no
+render-ahead, `SwapBuffersNow` do frame seguinte corre antes do novo `RenderAfterCameraSetup`/material
+build da próxima frame). Métricas por consumidor:
+- `logical_to_exact_present_ms`: do timestamp do primeiro pedido lógico do episódio stale até o primeiro
+  `SwapBuffers` após seleção de material com mapa **exato** (`stale=false`) — janela total do pedido até
+  estar apresentado;
+- `select_to_exact_present_ms`: da seleção do mapa exato no `gpu_submit` até o primeiro `SwapBuffers`
+  com ele;
+- `max_stale_span_ms`: intervalo entre o primeiro e o último `SwapBuffers` dentro da sequência stale.
+
+Resultados em **3 repetições OFF + 3 ON** (mais 2 execuções iniciais = 8 totais):
+
+- **Todas as 8 passaram** no critério ≤500 ms (`presented_age_pass=true` e `max-ms=500`):
+  `max_logical_to_exact_present_ms` entre **372,4 e 389,5 ms** nos 6 runs da matriz (pior = **389,5 ms**;
+  runs iniciais 376,4 e 376,9 ms); `select_to_exact_present_ms` máximo entre **15,3 e 52,9 ms**.
+- Em todos: exit 0, `phase_end=true`, `errors=[]`, **`over_limit_msgs` = 0** (nenhuma mensagem de limite
+  excedido), `check_sky_trace.cpython-311.pyc --expect-worker --expect-independent` **exit 0** (o checker
+  `.pyc` original rodou com Python 3.11.15 do `uv` e passou isolamento por consumidor).
+- `consumer_age` (relógio lógico máximo do evento) ficou entre **367 e 384 ms** (contra 513–548 ms em
+  2026-12-08); `max_stale_age_ms` ≤ 247 ms (prazo de 250 ms respeitado).
+- Distribuição de `present_interval` (diferença entre timestamps `BGE_SKY_FRAME_PRESENT` nos runs com
+  trace ligado): p50 ~3,0 ms (lógica em rajadas), p95 ~32,7–37,9 ms, p99 ~85–115 ms, máx. ~110–126 ms.
+  Trace ligado adiciona escrita stderr por evento (8 linhas por `acquire`) — não usar esses percentis
+  como tempo puro de render sem trace; os modos de benchmark acima medem sem trace.
+- **Limitação da medição:** `BGE_SKY_FRAME_PRESENT` é timestamp **CPU** logo após o retorno de
+  `SwapBuffers()` — ponto de entrega da fila de apresentação, sem readback bloqueante (proibido a 60 fps
+  pelo AGENTS.md), e não timestamp de scanout de fotão na tela. "Apresentado" é modelado como a última
+  geração ligada por `gpu_submit` antes do swap para aquele consumidor. É evidência muito mais forte que
+  o relógio lógico, mas não substitui medição de fotão/latência GPU externa nem teste em outro backend.
+
+### 10.7 A/B visual de imagem pós-tonemapping (estado estático convergido)
+
+Estado fixo não-grid aplicado e mantido por 100+ frames até convergência total (mapa e disco):
+`air=1,437`, `aerosol=1,213`, `ozone=1,387`, `elevation=0,1234 rad`, `rotation=0,37 rad`. Capturas PNG de
+1280×720 via `bge.render.makeScreenshot` no frame 100 (script/fixture local em `areatest_tmp/sky_hdr/fix_off`
+e `fix_on`). Comparação pixel a pixel dos pixels PNG 8 bits:
+- diferença média **0,358 / 255** (0,14%);
+- fração de pixels com diferença máx. por canal > 2/255: **0,098%**;
+- diferença máxima pontual: **17 / 255** (região localizada).
+
+Como referência de ruído, o próprio plano (§3) citava diferença média 0,408/255 e 0,29% >2/255 entre
+execuções do cache exato. Este A/B ficou abaixo dessa referência de ruído. As imagens estão salvas para
+revisão visual humana (a aprovação humana dada nesta rodada foi de limiares numéricos; o parecer visual
+final sobre a sequência continua sendo do usuário).
+
+### 10.8 Problema de ambiente encontrado: chave IFEO quebrada do `blenderplayer.exe`
+
+Ao tentar executar `bin/Release/blenderplayer.exe` recém-lincado, Windows retornava WinError 2 / exit 127
+("arquivo não encontrado") mesmo com o arquivo presente e íntegro. Causa identificada por consulta de
+registro: existe a chave `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution
+Options\blenderplayer.exe` com `Debugger = "C:\Program"` (caminho inexistente/incompleto) e
+`GlobalFlag = 0x02000000`. O loader do Windows tentava lançar `C:\Program` como debugger e falhava.
+**Não alteramos o registro do usuário.** Para todos os smokes/benchmarks usamos uma cópia do executável
+recém-lincado chamada `blenderplayer_bench.exe` no mesmo diretório `bin/Release` (mesmas DLLs). Para rodar
+pelo nome padrão `blenderplayer.exe`, o usuário precisa corrigir/remover essa chave IFEO manualmente se
+quiser.
+
+### 10.9 Testes executados nesta rodada e pendências abertas
+
+- GTests compilados e executados via runners standalone MSVC `/O2` + GTest de `extern/gtest` (o target
+  CMake `blender_test` completo, que exige compilar `bf_nodes` inteiro, **não** foi construído):
+  - `sky_hdr_error.*`: 2/2 PASSOU em `final_quant_prod.json` (inclui `production_matches_runtime` e
+    assertions de limiares aprovados contra ref 64/64 e convergida);
+  - `SkyKeyNormalization.*` em `source/blender/nodes/intern/sky_texture_scheduler_tests.cc`: 4/4 PASSARAM
+    (normalização só toca parâmetros da key do mapa e é idempotente, hits em mesmo bin, redução de
+    rebuilds em trajetória contínua, posição lógica inalterada). Ambos registrados em `TEST_SRC` de
+    `source/blender/nodes/CMakeLists.txt`.
+- Rebuild Release oficial MSBuild (`blender` e `blenderplayer`, `bf_intern_sky`, `bf_nodes_shader`,
+  `ge_ketsji`): **0 erros, 0 avisos**; `blender.exe` e `blenderplayer.exe` regenerados.
+- Smoke EEVEE headless no `blender.exe` rebuildado (viewport DCC, `MULTIPLE_SCATTERING` + disco, sol baixo
+  5°, crepúsculo −3° e air=2/aerosol=4/ozone=3): 3/3 `SMOKE_OK`, pixels finitos e não pretos; caminho DCC
+  não normaliza keys (`async_enabled` falso).
+
+**Gates ainda abertos (não declarar Fase 2 concluída):**
+1. Metas de frame do §1 no estresse rápido `all`/`air_density`/`sun_elevation` sintético (p95 de
+   `all` ~40 ms, p99 ~75 ms): continuam acima da meta de não ter stalls recorrentes >33 ms e +1 ms no p99
+   contra baseline. Segundo a árvore de decisão da Fase 2 (item 3+), só avançar para interpolação de
+   estados/LUTs ou compute GPU se o objetivo for otimizar essa trajetória rápida sintética — e com erro
+   medido nos limiares já aprovados (0,25/0,50/0,50/0,02, disco 0,10/0,005).
+2. Revisão visual humana de sequências (nascer, crepúsculo, horizonte, ghosting/crossfade se houver).
+3. Idade apresentada medida apenas por timestamps CPU pós-swap (ver §10.6); validar em Vulkan/outro
+   backend, Worlds/cenas distintos e medição de memória real do processo; undo/remoção de nó continua sem
+   hook específico (mitigado por época de World/TTL).
+4. Reprodução em `blender_test` oficial (após build do alvo `blender_test`) para fechar CI com
+   `SkyKeyNormalization` e `sky_hdr_error` dentro do binário único do CMake.
