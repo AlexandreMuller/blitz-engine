@@ -641,6 +641,13 @@ tonemapping, sem exposição.
 média ≤ 0,02 stop, p99 ≤ 0,10, p99,9 ≤ 0,25, p99 de croma ≤ 0,005; disco ≤ 0,05 stop e 0,005 de croma.
 Percentis vêm de histograma (resolução ~2,3%).
 
+> **Nota de 2026-12-29 sobre o harness:** os arquivos `sky_hdr_error_tests.cc` e
+> `summarize_hdr_error.py` citados acima não estavam no histórico git nem em disco (só restavam
+> `.pyc` antigos em `tests/python/sky/__pycache__`). Foram recriados a partir da especificação desta
+> seção e registrados no CMake (ver §9). Os números históricos de 2026-12-08 abaixo ficam preservados
+> sem alteração; as comparações de antes/depois da correção de base usam a baseline **re-medida** pelo
+> harness recriado na mesma máquina (§9).
+
 ### Resultado (pior célula de cada métrica, contra a referência 64/64)
 
 | Aproximação isolada | média (stops) | p99 | p99,9 | croma p99 | disco (stops / croma) | Veredito |
@@ -693,3 +700,172 @@ quadratura mais fina do mesmo modelo, não uma referência física independente 
    256×64; só depois reavaliar passos/MS LUT. O `max(cos,0)` já é equivalente e pode ficar.
 4. Rodar o relatório de novo após cada mudança; comparar custo de CPU contra a baseline (§4.1) antes
    de aceitar.
+
+## 9. Erro HDR pós-correção de base (passo 1 da ação recomendada, 2026-12-29)
+
+### Harness recriado e registro no CMake
+
+- **Arquivos recriados e registrados no CMake:** `source/blender/nodes/intern/sky_hdr_error_tests.cc`
+  (em `source/blender/nodes/CMakeLists.txt`: `TEST_SRC`, `TEST_INC` com `intern/sky/include` e
+  `intern/sky/source`, `TEST_LIB` com `bf_intern_sky`) e `tests/python/sky/summarize_hdr_error.py`. Sem
+  mudança de layout DNA/RNA nem de API pública fora de `intern/sky`.
+- **Modelo do harness:** classe `Model` parametrizada por `ApproxConfig`. A **referência 64/64** usa
+  passos uniformes 64/64, LUT de transmitância 256×64, ozônio log-normal, perfil molecular `powf`,
+  multiescatering analítico por amostra (sem MS LUT, como em `6df8a450bfb~1`) e disco por ray marching
+  direto de 64 passos (como o `SKY_multiple_scattering_precompute_sun` original). A **convergida** usa
+  passos 256/512 uniformes (demais parâmetros de referência). As fórmulas restauradas foram conferidas
+  contra as razões de coluna de §8: coluna do tent / log-normal = **79,79%**, pico da log-normal em
+  **22,93 km** e coluna `exp(-h/8)` / `powf` = **93,89%**.
+- **Matriz e métricas:** 108 cenários (9 elevações {60, 30, 10, 3, 0, −3, −6, −12, −18}° × 6 atmosferas ×
+  2 altitudes {1 m, 3000 m}), mapa 512×256 (stride 4) e disco 0,0095 rad. Cinco células por cenário:
+  zênite (≥30°), meio (10–30°), horizonte (0–10°), abaixo do horizonte (<0°) e auréola (<10° do Sol,
+  sobreposta às faixas). Stops = |log2((Y_t+0,001)/(Y_r+0,001))| na luminância Y de XYZ linear; croma =
+  distância xy CIE onde ambos Y ≥ 0,01. Percentis via histograma log-espaçado (4096 bins), diferente do
+  histograma de ~2,3% do script original. Resumo de cada variante = máximo entre as 540 células de
+  média/p99/p99,9/croma p99 e máximo entre os 108 cenários de disco (máx. entre borda inferior e superior
+  para stops e croma). O JSON contém `variants` (contra 64/64), `variants_vs_converged` (contra 256/512),
+  `controls.reference_vs_converged`, `phases`, `cpu_ms` por variante e `runtime_cpu` medido nas funções
+  reais `SKY_multiple_scattering_*`.
+- **Testes GTest:** `sky_hdr_error.production_matches_runtime` (sempre executado; compara o
+  `production_config()` do harness contra `SKY_multiple_scattering_precompute_texture` e
+  `SKY_multiple_scattering_precompute_sun`, exigindo p99,9 < 0,01 stop no mapa e erro relativo < 0,1% no
+  disco) **passou nas 5 execuções**. `sky_hdr_error.report` só calcula/escreve o JSON com
+  `BGE_SKY_HDR_REPORT=<json>` e passa; a avaliação dos limiares fica em `summary.pass` e na tabela do
+  script Python, para não quebrar CI enquanto os limiares não têm aprovação humana.
+- **Como foi executado:** a build tree `build_windows_Release_x64_vc17_GTests` não tinha nenhum `.exe` de
+  teste compilado (compilar `bf_nodes` + `blender_test` levaria horas). Compilou-se o **mesmo**
+  `sky_hdr_error_tests.cc` isoladamente com MSVC `/O2 /Ob2 /DNDEBUG /MD` + `WITH_TBB` + TBB pré-compilado
+  (`lib/windows_x64/tbb`) + `extern/gtest`, linkando `sky_multiple_scattering.cpp` real a cada passo
+  (script local `areatest_tmp/sky_hdr/build_runner.bat`, não commitado). Cada matriz levou ~218–245 s.
+  JSONs e resumos por etapa em `areatest_tmp/sky_hdr/` (`baseline_before.json`, `step1.json`,
+  `step2.json`, `step3_lut256.json`, `step4_final.json` e `*_summary.txt`).
+
+### Comparação com 2026-12-08 (§8) e controle da referência
+
+O harness recriado **não reproduziu os agregados absolutos** da tabela de §8 (o script original perdido
+tinha diferenças de agregação/máscaras que não conseguimos recuperar integralmente). Na baseline
+re-medida na mesma máquina/compilador, a produção antiga deu **média 1,392, p99 3,652, p99,9 3,921, croma
+0,3115, disco 16,84/0,214** (contra 0,52/2,00/3,16/0,214/4,80 em §8). Os **discos** das ablações de
+passos (1,16/0,018), ozônio tent (0,34/0,018), molécula `exp(-h/8)` (0,50/0,017), quadrática (0) e
+`max(cos,0)` (0) e vários **p99** (quadrática 0,217 vs 0,21; 12/8+quadrática 1,119 vs 1,12; MS LUT 32×32
+0,205 vs 0,20) bateram com §8. Por isso o antes/depois abaixo usa **somente** a baseline re-medida no
+mesmo harness e máquina, sem misturar absolutos da medição antiga.
+
+**Piso de quadratura da referência:** contra a convergida 256/512, a própria referência 64/64 tem
+**média 0,202, p99 0,435, p99,9 0,435, croma p99 0,0113** e reprova **99/540** células nos limiares
+propostos. A referência com amostras quadráticas (`quadratic_64_64`) tem p99 0,404 contra a convergida.
+Logo os limiares propostos (média 0,02, p99 0,10, croma 0,005) são **mais apertados que o próprio erro de
+quadratura da referência 64/64 contra a convergida**: precisam de revisão humana (referência convergida
+e/ou limiares relativos ao piso de quadratura, além do A/B visual de §6.3).
+
+### Resultado por etapa de correção (pior célula de 540; disco máx. sobre 108)
+
+- **Baseline (produção antiga):** passos 12/8 (uniforme na LUT de transmitância, quadrático no mapa),
+  LUT 64×16, MS LUT 32×32, ozônio tent, molécula `exp(-h/8)`, disco pela LUT.
+- **Passo 1:** ozônio log-normal + perfil molecular `powf` restaurados.
+- **Passo 2:** transmitância do disco por ray marching direto de 64 passos (`SUN_TRANSMITTANCE_STEPS`)
+  em `sun_transmittance` (substitui `lookup_sun_transmittance`), sem usar a LUT; mantém o snapshot de
+  densidades do mapa publicado via `SkyLutCache`.
+- **Passo 3a:** LUT de transmitância **256×64 linear**, mantendo passos 12/8 e MS LUT 32×32.
+- **Final (passos 3a + reavaliação):** passos **32/32**, MS LUT **64×64**, LUT 256×64, distribuição
+  quadrática e `max(cos,0)` mantidos.
+
+| Etapa | média (stops) | p99 | p99,9 | croma p99 | disco (stops / croma) | Células reprovadas (mapa / disco) |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline re-medida | 1,392 | 3,652 | 3,921 | 0,3115 | 16,84 / 0,2137 | 489/540 mapa; 61/108 disco |
+| Passo 1 (log-normal + `powf`) | 1,179 | 3,217 | 3,486 | 0,3002 | 16,42 / 0,2013 | 462/540; 50/108 |
+| Passo 2 (+ disco RM 64 direto) | 1,179 | 3,217 | 3,486 | 0,3002 | **0,000 / 0,0000** | 462/540; **0/108** |
+| Passo 3a (+ LUT 256×64 linear; 12/8, MS 32×32) | 0,789 | 1,119 | 1,119 | 0,0606 | **0,000 / 0,0000** | 420/540; 0/108 |
+| **Final (LUT 256×64, passos 32/32, MS 64×64)** | **0,215** | **0,220** | **0,221** | **0,0112** | **0,000 / 0,0000** | **149/540; 0/108** |
+
+Controle de quadratura (referência 64/64 **contra a convergida**): média 0,202, p99 0,435, p99,9 0,435,
+croma 0,0113 (99/540 células; disco 0,07/0,002). Produção final **contra a convergida**: média **0,194**,
+p99 **0,405**, p99,9 **0,410**, croma p99 **0,0151**, disco **0,000/0,0000**, 124/540 células fora dos
+limiares propostos — ou seja, no piso de quadratura da referência contra a convergida. Por fase na
+produção final contra ref 64/64: dia média/p99 0,215/0,220, sol baixo 0,107/0,195 e crepúsculo
+**0,100/0,101** (na baseline: crepúsculo 0,938/3,652 e sol baixo 1,392/2,713). Nenhum pixel negativo.
+
+### Reavaliação de LUT não linear, passos e MS LUT
+
+- **LUT não linear vs 256×64 linear:** testada parametrização não linear concentrando texels perto do
+  horizonte e do solo (expoente 2 em `u` e `v`, com inversa exata no lookup) em 256×64: média 0,822, p99
+  1,123, croma p99 0,0709 — **não melhorou** a linear 256×64 (0,789/1,119/0,0606) e adicionaria `powf` por
+  amostra no laço interno. Escolhida a **256×64 linear** (bilinear inalterada, mesma resolução da
+  referência).
+- **Passos 12/8 e MS LUT 32×32 depois da LUT 256×64** (linhas da matriz final; todas com log-normal,
+  `powf` e disco RM 64 direto):
+
+| Config | média ref | p99 ref | croma ref | p99 conv | células fora (ref / conv) | LUT p50 harness (ms) | Mapa p50/p95 harness (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT 256×64, passos 12/8, MS 32×32 | 0,789 | 1,119 | 0,0606 | 1,187 | 420 / 447 | 1,95 | 9,73 / 18,37 |
+| LUT 256×64, passos 32/32, MS 32×32 | 0,215 | 0,221 | 0,0152 | 0,405 | 337 / 326 | 4,92 | 34,42 / 66,62 |
+| **LUT 256×64, passos 32/32, MS 64×64 (final)** | **0,215** | **0,220** | **0,0112** | **0,405** | **149 / 124** | **4,52** | **33,47 / 66,18** |
+| LUT 256×64, passos 64/64, MS 64×64 | 0,210 | 0,217 | 0,0126 | 0,404 | 141 / 89 | 8,54 | 67,03 / 122,51 |
+
+Conclusão: manter passos 12/8 deixava p99 de mapa 1,12 stop (vs ref e 1,19 vs convergida), ~6× o piso de
+quadratura — base ruim para receber histerese. Passos **32/32** capturam praticamente todo o ganho (subir
+para 64/64 muda p99 de 0,220 para 0,217 contra ref e 0,405 para 0,404 contra convergida, dobrando o custo
+do mapa). A MS LUT **64×64** não mudou o tempo de mapa (mesmo lookup bilinear) e melhorou croma
+(0,0152 → 0,0112) e células reprovadas contra ref (337 → 149). Mantém-se `max(cos,0)` (já equivalente) e
+a distribuição quadrática com jitter 0,5.
+
+### Custo de CPU e memória
+
+Medido chamando `SKY_multiple_scattering_*` diretamente no binário standalone do harness (MSVC `/O2` +
+TBB), **não** dentro do `blender.exe` completo — os 71,7 ms p50 de §3 foram medidos no binário Blender
+em outro contexto e não servem de denominador direto. Mapa quente = `precompute_texture` 512×256 com
+snapshot em cache (varia elevação solar, que não entra na key da LUT); LUT fria = construção do snapshot
+via `precompute_sun` com densidades únicas; miss frio total = LUT fria + 1º mapa.
+
+| Etapa | Mapa quente p50 / p95 (ms) | LUT fria p50 (ms) | Miss frio total p50 / p95 (ms) | Disco quente p50 / p95 (µs) |
+|---|---:|---:|---:|---:|
+| Baseline | 5,06 / 12,13 | 0,11 | 5,35 / 10,13 | 0,1 / 0,2 |
+| Passo 1 (log-normal + `powf`) | 7,73 / 10,95 | 0,20 | 8,08 / 10,31 | 0,1 / 0,2 |
+| Passo 2 (+ disco RM 64) | 7,65 / 13,06 | 0,21 | 8,32 / 10,90 | 5,9 / 6,5 |
+| Passo 3a (LUT 256×64; 12/8, MS 32) | 8,58 / 13,25 | 1,58 | 9,08 / 15,62 | 8,1 / 8,4 |
+| **Final (32/32, LUT 256×64, MS 64×64)** | **27,17 / 32,88** | **4,08** | **33,53 / 41,73** | **5,8 / 8,4** |
+
+- Ozônio log-normal e `powf` **também** custam no laço de `get_inscattering` (via
+  `get_atmosphere_collision_coefficients`), não só no pré-cálculo da LUT como supunha §8: subiram o mapa
+  quente de ~5,1 para ~7,7 ms p50.
+- O disco por ray marching direto custa **~6–8 µs por chamada** (contra ~0,1 µs da LUT): desprezível na
+  thread principal. Entre execuções, o p50 desse timer variou de 5,8 a 8,1 µs (ruído de timer).
+- Passos 32/32 multiplicam o custo de CPU do mapa (~8,6 → ~27,2 ms p50 no mapa quente), mas o miss frio
+  total continua em **~33,5 ms p50 / ~41,7 ms p95**, bem abaixo do prazo de fallback síncrono de 250 ms
+  (`SKY_MAP_CACHE_SYNC_DEADLINE_MS`) e do teto de 500 ms. O efeito em `all` no agendador (com worker e
+  contenção) ainda precisa ser medido nos smokes do player — não inferir aprovação de 500 ms aqui.
+- **Memória por snapshot de `SkyLutCache`:** passa de 32 KiB (16 KiB LUT T + 16 KiB MS) para **320 KiB**
+  (256 KiB LUT T 256×64 + 64 KiB MS 64×64). Com capacidade 8, o teto do cache sobe de ~256 KiB para
+  **~2,5 MiB**. Comentário de tamanho em `sky_multiple_scattering.cpp` atualizado.
+
+### Build Release e smoke do binário rebuildado
+
+- Build incremental oficial via MSBuild 17.14 (VS 2022, `Configuration=Release`, `Platform=x64`,
+  `VC_ExecutablePath_x86_x64` apontando para MSVC 14.44.35207 HostX64 como em `blitz_make.bat`) dos
+  projetos `bf_intern_sky`, `blender` (`source/creator/blender.vcxproj`) e `blenderplayer` na build tree
+  `K:\Blitz-Engine\build_windows_Release_x64_vc17_Release`: **0 erros, 0 avisos** no `bf_intern_sky` e
+  links concluídos (`blender.exe` e `blenderplayer.exe` regenerados em `bin/Release/`).
+- Smoke headless EEVEE (`blender.exe -b --factory-startup`, script local
+  `areatest_tmp/sky_hdr/smoke_sky_release.py`): World com `ShaderNodeTexSky`
+  `sky_type='MULTIPLE_SCATTERING'`, `sun_disc=True`, `sun_size=0,0095`, renders 64×64 OPEN_EXR em
+  sol baixo (5°), crepúsculo (−3°) e atmosfera turva/ozônio 3× (air=2, aerosol=4, ozone=3). Os três
+  renders terminaram com exit 0 e pixels finitos não pretos (`SMOKE_OK`; primeiro render 1845 ms com
+  compilação de shaders, seguintes ~251 ms e ~253 ms — tempos de frame completos, não só do mapa).
+  Build do target CMake `blender_test` completo (requer `bf_nodes` inteiro) e smoke do player standalone
+  **não foram executados** nesta rodada.
+
+### Estado dos gates
+
+- **Limiares seguem SEM aprovação humana** e a produção final ainda não cumpre os valores propostos
+  (0,02/0,10/0,25/0,005), embora tenha atingido o piso de quadratura da referência contra a convergida e
+  erro zero no disco. A escolha de limiares (e da referência de comparação do gate) é decisão humana.
+- **Histerese/quantização (passo 2 do plano) não foi implementada** e continua bloqueada até a aprovação
+  humana dos limiares + revisão visual HDR. Também seguem pendentes idade apresentada na GPU ≤ 500 ms com
+  dois nós e memória/backend/Worlds distintos.
+
+Comandos (Git Bash, uma linha cada):
+
+- Relatório via `blender_test` (após build do target `blender_test` na config com `WITH_GTESTS=ON`):
+  `BGE_SKY_HDR_REPORT=K:/Blitz-Engine/blitz-engine/areatest_tmp/sky_hdr/report.json blender_test.exe --gtest_filter='sky_hdr_error.*'`
+- Resumo do JSON:
+  `python tests/python/sky/summarize_hdr_error.py areatest_tmp/sky_hdr/report.json --cells`
