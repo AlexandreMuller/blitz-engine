@@ -39,6 +39,7 @@
 #include <fmt/format.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 
@@ -309,6 +310,18 @@ bool KX_KetsjiEngine::UseRenderAhead()
   return enabled;
 }
 
+static void sky_trace_present_cpu()
+{
+  static const bool enabled = std::getenv("BGE_SKY_PRECOMPUTE_TRACE") != nullptr;
+  if (!enabled) {
+    return;
+  }
+  const double t_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  std::fprintf(stderr, "BGE_SKY_FRAME_PRESENT t_ms=%.3f\n", t_ms);
+}
+
 void KX_KetsjiEngine::SwapBuffersNow()
 {
   if (m_swapBuffersPending) {
@@ -316,6 +329,7 @@ void KX_KetsjiEngine::SwapBuffersNow()
     m_canvas->SwapBuffers();
     m_logger.StartLog(tc_rasterizer);
     m_swapBuffersPending = false;
+    sky_trace_present_cpu();
   }
 }
 
@@ -383,6 +397,7 @@ void KX_KetsjiEngine::EndFrame()
     m_logger.StartLog(tc_latency);
     m_canvas->SwapBuffers();
     m_logger.StartLog(tc_rasterizer);
+    sky_trace_present_cpu();
   }
 
   m_canvas->EndDraw();
