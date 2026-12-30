@@ -202,6 +202,17 @@ class LightModule {
   void shape_display_draw(View &view, gpu::FrameBuffer *view_fb);
   void debug_draw(View &view, gpu::FrameBuffer *view_fb);
 
+  /* True if at least one active light has shadow jitter enabled on its light data. */
+  bool has_jittered_lights() const
+  {
+    for (const Light &light : light_map_.values()) {
+      if ((light.flags & LIGHT_USE_SHADOW_JITTER) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   template<typename PassType> void bind_resources(PassType &pass)
   {
     pass.bind_ssbo(LIGHT_CULL_BUF_SLOT, &culling_data_buf_);

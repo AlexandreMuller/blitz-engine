@@ -384,9 +384,12 @@ class DeferredLayer : DeferredLayerBase {
   /* Combine direct and indirect light contributions and apply BSDF color. */
   PassSimple combine_ps_ = {"Combine"};
 
-  /* UPBGE: SVGF-lite shadow denoising passes. Temporal accumulation of the direct (shadowed)
-   * radiance (with luminance moments), independent from the TAA/film accumulation, followed by
-   * 4 iterations of a variance-guided a-trous filter (strides 1/2/4/8). */
+  /* UPBGE: SVGF-lite shadow denoising passes (Fase 2: penumbra mask + tile compaction +
+   * indirect dispatch). Temporal accumulation of the direct (shadowed) radiance (with
+   * luminance moments), independent from the TAA/film accumulation, followed by 4 iterations
+   * of a variance-guided a-trous filter (strides 1/2/4/8). */
+  PassSimple shadow_denoise_tile_classify_ps_ = {"ShadowDenoiseTileClassify"};
+  PassSimple shadow_denoise_tile_compact_ps_ = {"ShadowDenoiseTileCompact"};
   PassSimple shadow_denoise_temporal_ps_ = {"ShadowDenoiseTemporal"};
   PassSimple shadow_denoise_atrous_ps_[4] = {{"ShadowDenoiseAtrous0"},
                                              {"ShadowDenoiseAtrous1"},
@@ -403,6 +406,15 @@ class DeferredLayer : DeferredLayerBase {
    * RGB = radiance, A = filtered variance. */
   Texture shadow_atrous_scratch_txs_[2] = {Texture("shadow_atrous_scratch_a"),
                                            Texture("shadow_atrous_scratch_b")};
+  /* Per-pixel shadow visibility (R8) written by the light evaluation for the penumbra mask. */
+  Texture shadow_visibility_tx_ = {"shadow_visibility_tx"};
+  /* 8x8 noisy tile mask reduced from shadow_visibility_tx_ and its 3x3 dilation D1. */
+  Texture shadow_denoise_tile_mask_tx_ = {"shadow_denoise_tile_mask"};
+  Texture shadow_denoise_filter_mask_tx_ = {"shadow_denoise_filter_mask"};
+  /* Single compacted D1 tile list + indirect dispatch args shared by temporal and a-trous. */
+  DispatchIndirectBuf shadow_denoise_dispatch_buf_ = {"shadow_denoise_dispatch_buf"};
+  draw::StorageArrayBuffer<uint, 1024, true> shadow_denoise_tiles_buf_ = {
+      "shadow_denoise_tiles_buf"};
   /* Index of the history texture to read (reproject from) this frame. */
   int shadow_history_index_ = 0;
   /* UPBGE Fase 3b (3/3): leafs "Merged" do prepass, um por classe de cull e movimento.
@@ -412,8 +424,9 @@ class DeferredLayer : DeferredLayerBase {
       {nullptr, nullptr}, {nullptr, nullptr}};
   /* True if the read history contains data from the previous frame. */
   bool shadow_history_valid_ = false;
-  /* Fullscreen dispatch size for the denoise passes. Updated at render time. */
-  int3 shadow_denoise_dispatch_size_ = int3(1);
+  /* Dispatch sizes (in workgroups) for the tile classify and tile compact passes. */
+  int3 shadow_denoise_classify_dispatch_size_ = int3(1);
+  int3 shadow_denoise_compact_dispatch_size_ = int3(1);
 
   /**
    * Accumulation textures for all stages of lighting evaluation (Light, SSR, SSSS, SSGI ...).
@@ -458,6 +471,10 @@ class DeferredLayer : DeferredLayerBase {
                           int2(1),
                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE,
                           data);
+    shadow_visibility_tx_.ensure_2d(
+        gpu::TextureFormat::UNORM_8,
+        int2(2),
+        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   }
 
   void begin_sync();

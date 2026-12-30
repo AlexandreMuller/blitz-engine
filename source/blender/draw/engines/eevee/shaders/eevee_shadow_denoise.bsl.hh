@@ -20,7 +20,9 @@
  *   luminance moments (m1, m2) and the history length: the accumulated variance is the natural
  *   noise gate for the spatial filter. While the history is still short (len < 4), the moments
  *   are augmented with a spatial 3x3 estimate from the current frame so the filter is active
- *   from the first frames. Two persistent ping-pong history texture arrays are kept (one layer
+ *   from the first frames. When light direction jitter is off, a 5x5 mean-shift detector lowers
+ *   history length/blend on lighting changes (moving occluder or light) to avoid lag blotches.
+ *   Two persistent ping-pong history texture arrays are kept (one layer
  *   per closure bin): radiance + view depth, and moments + history length.
  *
  * - atrous_main: Variance-guided a-trous filter. Four iterations with strides 1/2/4/8
@@ -33,12 +35,23 @@
  *   iterating. The iterations ping-pong through scratch buffers and the last one encodes the
  *   result back into the direct radiance buffers that the combine pass reads.
  *
+ * Penumbra mask + tile compaction + indirect dispatch:
+ * - light_eval_frag writes the aggregate shadow visibility to an R8 texture;
+ * - tile_classify flags 8x8 tiles containing penumbra noise (partial visibility or mixed
+ *   shadowed/lit samples for 1-spp binary shadows) into a noisy tile mask;
+ * - tile_compact builds one tile coordinate list + DispatchCommand for the 3x3 dilation D1 of
+ *   noisy tiles plus the D1 mask texture. Both temporal_main and atrous_main run on D1, so every
+ *   noisy-tile pixel has all of its taps (up to 8px away) reading buffers written this frame and
+ *   every pixel in D1 receives the filtered result (no raw 1-spp seams at noisy-tile borders).
+ *   Clean tiles outside D1 are never dispatched and keep their exact unfiltered radiance.
+ *
  * The whole pipeline is only enabled when Scene.eevee.shadow_use_denoise is set and the SPFD
  * soft shadow path is disabled.
  */
 
 #pragma once
 
+#include "draw_command_shared.hh"
 #include "draw_view.bsl.hh"
 #include "eevee_closure.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
@@ -73,12 +86,130 @@ float4 bilinear_weights_from_subpixel_coord(float2 co)
   return weights;
 }
 
+struct TileClassify {
+  [[sampler(0)]] sampler2D shadow_visibility_tx;
+  [[image(0, write, UINT_8)]] uimage2D out_tile_mask_img;
+
+  [[shared]] uint tile_vis_flags;
+};
+
+/**
+ * Reduces the per-pixel shadow visibility into an 8x8 tile mask of noisy penumbra tiles.
+ * A tile is noisy if it contains partially occluded visibility or mixes shadowed (vis < 0.5)
+ * and lit (vis > 0.5) surface pixels. Mixing 0/1 samples inside a tile catches binary 1-spp
+ * penumbras of any orientation and width (no cross-offset sampling blind spots). Full light
+ * and umbra interiors have uniform visibility and stay unflagged.
+ */
+[[compute, local_size(SHADOW_DENOISE_GROUP_SIZE, SHADOW_DENOISE_GROUP_SIZE)]]
+void tile_classify([[resource_table]] TileClassify &srt,
+                   [[resource_table]] const gbuffer::Reader &reader,
+                   [[work_group_id]] const uint3 group_id,
+                   [[local_invocation_id]] const uint3 local_id,
+                   [[local_invocation_index]] const uint local_index)
+{
+  if (local_index == 0u) {
+    srt.tile_vis_flags = 0u;
+  }
+
+  barrier();
+
+  int2 texel = int2(group_id.xy) * SHADOW_DENOISE_GROUP_SIZE + int2(local_id.xy);
+  if (in_texture_range(texel, srt.shadow_visibility_tx) &&
+      reader.read_header(texel).closure_len() > 0)
+  {
+    float vis = texelFetch(srt.shadow_visibility_tx, texel, 0).r;
+    uint flags = 0u;
+    if (vis > 0.01f && vis < 0.99f) {
+      flags = 4u;
+    }
+    if (vis < 0.5f) {
+      flags |= 1u;
+    }
+    else {
+      flags |= 2u;
+    }
+    atomicOr(srt.tile_vis_flags, flags);
+  }
+
+  barrier();
+
+  if (local_index == 0u) {
+    uint flags = srt.tile_vis_flags;
+    uint is_noisy = (((flags & 3u) == 3u) || (flags & 4u) != 0u) ? 1u : 0u;
+    imageStore(srt.out_tile_mask_img, int2(group_id.xy), uint4(is_noisy, 0u, 0u, 0u));
+  }
+}
+
+struct TileCompact {
+  [[storage(0, read_write)]] DispatchCommand &dispatch_buf;
+
+  [[storage(1, write)]] uint (&tiles_buf)[];
+
+  [[image(0, read, UINT_8)]] uimage2D in_tile_mask_img;
+  [[image(1, write, UINT_8)]] uimage2D out_filter_mask_img;
+};
+
+/**
+ * Compacts the 3x3 neighborhood of noisy tiles (dilated tile set D1) into a single tile list
+ * + indirect dispatch args shared by temporal and a-trous, and writes the D1 mask texture.
+ * Every pixel in a noisy tile (M) is at least 8px inside D1, so all of its a-trous taps
+ * (max offset 8px for strides 1/2/4/8) land inside D1: scratch taps inside D1 are always
+ * initialized this frame, and a-trous writes the denoised result across the whole halo D1
+ * instead of leaving raw 1-spp pixels next to filtered tiles.
+ * Dispatched with 1 thread per tile (local_size 8x8 over ceil(tiles_extent / 8)).
+ */
+[[compute, local_size(SHADOW_DENOISE_GROUP_SIZE, SHADOW_DENOISE_GROUP_SIZE)]]
+void tile_compact([[resource_table]] TileCompact &srt,
+                  [[global_invocation_id]] const uint3 global_id)
+{
+  int2 tile = int2(global_id.xy);
+
+  if (all(equal(tile, int2(0)))) {
+    /* Same Windows/Intel atomics workaround as raytracing::tile_compact (Ref #124060). */
+#if (defined(GPU_INTEL) && defined(OS_WIN)) || defined(GLSL_CPP_STUBS)
+    atomicExchange(srt.dispatch_buf.num_groups_y, 1u);
+    atomicExchange(srt.dispatch_buf.num_groups_z, 1u);
+#else
+    srt.dispatch_buf.num_groups_y = 1u;
+    srt.dispatch_buf.num_groups_z = 1u;
+#endif
+  }
+
+  if (!in_image_range(tile, srt.in_tile_mask_img)) {
+    return;
+  }
+
+  bool near_noisy = false;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      int2 adj = tile + int2(x, y);
+      if (in_image_range(adj, srt.in_tile_mask_img)) {
+        if (imageLoad(srt.in_tile_mask_img, adj).r != 0u) {
+          near_noisy = true;
+        }
+      }
+    }
+  }
+
+  imageStore(srt.out_filter_mask_img, tile, uint4(near_noisy ? 1u : 0u, 0u, 0u, 0u));
+
+  if (near_noisy) {
+    uint tile_index = atomicAdd(srt.dispatch_buf.num_groups_x, 1u);
+    srt.tiles_buf[tile_index] = packUvec2x16(uint2(tile));
+  }
+}
+
 struct DenoiseTemporal {
   [[specialization_constant(1)]] int closure_count;
+  /* True when light directions are jittered per frame (global shadow jitter enabled):
+   * frame-to-frame radiance changes are then random sampling, not scene lighting motion,
+   * so temporal accumulation runs with its regular blend without the change detector. */
+  [[specialization_constant(4)]] bool light_dir_jitter;
 
-  [[sampler(0)]] usampler2D direct_radiance_1_tx;
-  [[sampler(1)]] usampler2D direct_radiance_2_tx;
-  [[sampler(2)]] usampler2D direct_radiance_3_tx;
+  [[storage(0, read)]] uint (&tiles_coord_buf)[];
+
+  /* Full direct radiance array (one layer per active bin), fetched by bin layer directly. */
+  [[sampler(0)]] usampler2DArray direct_radiance_txs;
   [[sampler(3)]] sampler2DDepth depth_tx;
   [[sampler(4)]] sampler2D vector_tx;
   [[sampler(5)]] sampler2DArray history_tx;
@@ -93,20 +224,7 @@ struct DenoiseTemporal {
 
   float3 load_radiance_direct(int2 texel, int bin) const
   {
-    uint data = 0u;
-    switch (bin) {
-      case 0:
-        data = texelFetch(direct_radiance_1_tx, texel, 0).r;
-        break;
-      case 1:
-        data = texelFetch(direct_radiance_2_tx, texel, 0).r;
-        break;
-      case 2:
-        data = texelFetch(direct_radiance_3_tx, texel, 0).r;
-        break;
-      default:
-        break;
-    }
+    uint data = texelFetch(direct_radiance_txs, int3(texel, bin), 0).r;
     return rgb9e5_decode(data);
   }
 
@@ -157,7 +275,8 @@ struct DenoiseTemporal {
 /**
  * Temporal reprojection and accumulation of the direct (shadowed) radiance.
  *
- * Dispatched at full resolution. Runs once for all closure bins (specialized by closure_count).
+ * Dispatched indirectly over the compacted temporal tile list (8x8 workgroup per tile).
+ * Runs once for all closure bins (specialized by closure_count).
  *
  * Input: Noisy direct radiance, depth, velocity, persistent history.
  * Output: New history (accumulated radiance + view depth).
@@ -166,9 +285,11 @@ struct DenoiseTemporal {
 void temporal_main([[resource_table]] DenoiseTemporal &srt,
                    [[resource_table]] const draw::View &views,
                    [[resource_table]] const gbuffer::Reader &reader,
-                   [[global_invocation_id]] const uint3 global_id)
+                   [[work_group_id]] const uint3 work_group,
+                   [[local_invocation_id]] const uint3 local_id)
 {
-  int2 texel = int2(global_id.xy);
+  uint2 tile_co = unpackUvec2x16(srt.tiles_coord_buf[work_group.x]);
+  int2 texel = int2(local_id.xy + tile_co * uint(SHADOW_DENOISE_GROUP_SIZE));
   if (!in_image_range(texel, srt.out_history_img)) {
     return;
   }
@@ -212,8 +333,8 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
 
         /* Current frame 3x3 neighborhood statistics in YCoCg for history clamping
          * (mean +/- stddev instead of raw RGB min/max, which is inflated by noisy outliers).
-         * Luminance moments (m1, m2) are still accumulated in linear RGB to seed the
-         * spatial variance estimate while history length < 4. */
+         * Luminance moments (m1, m2) are also used for the spatial variance estimate while
+         * history length < 4 and for lighting-change detection. */
         float3 in_radiance_ycocg = colorspace::YCoCg_from_scene_linear(in_radiance);
         float3 y_mean = in_radiance_ycocg;
         float3 y_moment = in_radiance_ycocg * in_radiance_ycocg;
@@ -229,7 +350,7 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
               continue;
             }
             int2 sample_texel = texel + int2(x, y);
-            if (!in_texture_range(sample_texel, srt.direct_radiance_1_tx)) {
+            if (!in_texture_range(sample_texel, srt.direct_radiance_txs)) {
               continue;
             }
             if (reader.read_bin(sample_texel, uchar(bin)).type == CLOSURE_NONE_ID) {
@@ -286,16 +407,59 @@ void temporal_main([[resource_table]] DenoiseTemporal &srt,
           /* Reprojected history is stored in linear RGB. Convert to YCoCg, clamp to the
            * local mean +/- deviation box, then convert back. safe_color guards against
            * negative RGB produced by chroma (Co/Cg) clamping near saturated colors. */
-          float3 history_ycocg = colorspace::YCoCg_from_scene_linear(history.rgb / history.w);
+          float3 hist_radiance = history.rgb / history.w;
+          float3 history_ycocg = colorspace::YCoCg_from_scene_linear(hist_radiance);
           history_ycocg = clamp(history_ycocg, clamp_min_ycocg, clamp_max_ycocg);
           float3 history_radiance = colorspace::safe_color(
               colorspace::scene_linear_from_YCoCg(history_ycocg));
 
           /* Adaptive accumulation driven by the history length (capped at 64 frames),
            * reduced on fast motion to limit smearing. */
-          len = min(moments.b / history.w + 1.0f, 64.0f);
-          float blend = min(1.0f - 1.0f / len, 0.9f);
+          float raw_len = min(moments.b / history.w + 1.0f, 64.0f);
+          float blend = min(1.0f - 1.0f / raw_len, 0.9f);
           blend *= 1.0f - saturate(velocity_px * 0.02f);
+          float conf = 1.0f;
+
+          /* Lighting/shadow change detection: an occluder or light moving changes radiance
+           * at ground pixels whose surface depth/velocity are unchanged. Comparing a 5x5
+           * current mean (25 samples) against the reprojected history mean gives a stable,
+           * spatially coherent z-score when weighted by the expected variance of the
+           * difference (spatial mean variance + steady-state EMA variance of the history
+           * mean). z <= 2.5 keeps full accumulation on static penumbra noise; z -> 5 drops
+           * blend and history length so spatial filtering takes over the new lighting. */
+          if (!srt.light_dir_jitter) {
+            float sum_lum5 = cur_lum;
+            float sum_l2_5 = cur_lum * cur_lum;
+            for (int y = -2; y <= 2; y++) {
+              for (int x = -2; x <= 2; x++) {
+                if (x == 0 && y == 0) {
+                  continue;
+                }
+                int2 st = texel + int2(x, y);
+                if (!in_texture_range(st, srt.direct_radiance_txs)) {
+                  continue;
+                }
+                float l = luminance(colorspace::safe_color(srt.load_radiance_direct(st, bin)));
+                sum_lum5 += l;
+                sum_l2_5 += l * l;
+              }
+            }
+            float n5 = 25.0f;
+            float mean5 = sum_lum5 * safe_rcp(n5);
+            float var5 = max(sum_l2_5 * safe_rcp(n5) - mean5 * mean5, 0.0f);
+
+            float hist_m1 = moments.r * safe_rcp(history.w);
+            float hist_m2 = moments.g * safe_rcp(history.w);
+            float hist_var = max(hist_m2 - hist_m1 * hist_m1, 0.0f);
+            float ema_var_factor = (1.0f - blend) * safe_rcp(1.0f + blend);
+            float floor_var = 0.02f * max(hist_m1, mean5) + 1e-4f;
+            float var_diff = var5 * safe_rcp(n5) + hist_var * ema_var_factor + floor_var * floor_var;
+            float z = abs(hist_m1 - mean5) * safe_rcp(sqrt(var_diff));
+            conf = saturate(1.0f - (z - 2.0f) * 0.4f);
+          }
+
+          len = 1.0f + (raw_len - 1.0f) * conf;
+          blend *= conf;
           out_radiance = mix(in_radiance, history_radiance, blend);
           out_m1 = mix(cur_m1, moments.r / history.w, blend);
           out_m2 = mix(cur_m2, moments.g / history.w, blend);
@@ -327,6 +491,8 @@ struct DenoiseAtrous {
   /* Last iteration: encode the result into the direct radiance buffers instead of the scratch. */
   [[specialization_constant(3)]] bool atrous_final;
 
+  [[storage(0, read)]] uint (&tiles_coord_buf)[];
+
   /* Input radiance. RGB = radiance, A = variance (only valid from the second iteration on;
    * on the first iteration the variance comes from the moments texture). */
   [[sampler(0)]] sampler2DArray in_radiance_tx;
@@ -334,46 +500,41 @@ struct DenoiseAtrous {
   [[sampler(1)]] sampler2DArray in_moments_tx;
   [[sampler(2)]] sampler2DDepth depth_tx;
 
-  [[image(0, read_write, DEFERRED_RADIANCE_FORMAT)]] uimage2D direct_radiance_1_img;
-  [[image(1, read_write, DEFERRED_RADIANCE_FORMAT)]] uimage2D direct_radiance_2_img;
-  [[image(2, read_write, DEFERRED_RADIANCE_FORMAT)]] uimage2D direct_radiance_3_img;
+  /* Full direct radiance array (one layer per active bin). */
+  [[image(0, read_write, DEFERRED_RADIANCE_FORMAT)]] uimage2DArray direct_radiance_img;
   /* Scratch output for the non-final iterations (ping-ponged by the caller). */
-  [[image(3, write, SFLOAT_16_16_16_16)]] image2DArray out_scratch_img;
+  [[image(1, write, SFLOAT_16_16_16_16)]] image2DArray out_scratch_img;
+  /* Dilated tile mask D1: scratch is only written inside these tiles, so iterations reading
+   * the scratch must not gather taps from outside them. */
+  [[image(2, read, UINT_8)]] uimage2D in_tile_mask_img;
 
   void store_radiance_direct(int2 texel, int bin, float3 radiance)
   {
     uint data = rgb9e5_encode(radiance);
-    switch (bin) {
-      case 0:
-        imageStore(direct_radiance_1_img, texel, uint4(data));
-        break;
-      case 1:
-        imageStore(direct_radiance_2_img, texel, uint4(data));
-        break;
-      case 2:
-        imageStore(direct_radiance_3_img, texel, uint4(data));
-        break;
-      default:
-        break;
-    }
+    imageStore(direct_radiance_img, int3(texel, bin), uint4(data));
   }
 };
 
 /**
  * One iteration of the variance-guided a-trous filter over the accumulated radiance.
  *
- * Dispatched at full resolution, once per stride (1/2/4/8). Runs once for all closure bins
- * (specialized by closure_count). The final iteration writes the denoised radiance back into
- * the direct radiance buffers read by the combine pass; the others write radiance + filtered
- * variance into the scratch buffer for the next iteration.
+ * Dispatched indirectly over the compacted dilated tile list (D1), once per stride
+ * (1/2/4/8). Runs once for all closure bins (specialized by closure_count). The final
+ * iteration writes the denoised radiance back into the direct radiance buffers read by the
+ * combine pass for every surface pixel in D1 (so pixels between noisy tiles receive the
+ * temporally accumulated result instead of raw 1-spp noise); the others write radiance +
+ * filtered variance into the scratch buffer (written on all D1 tiles). Taps outside D1 are
+ * skipped for scratch iterations since scratch outside D1 is never written this frame.
  */
 [[compute, local_size(SHADOW_DENOISE_GROUP_SIZE, SHADOW_DENOISE_GROUP_SIZE)]]
 void atrous_main([[resource_table]] DenoiseAtrous &srt,
                  [[resource_table]] const draw::View &views,
                  [[resource_table]] const gbuffer::Reader &reader,
-                 [[global_invocation_id]] const uint3 global_id)
+                 [[work_group_id]] const uint3 work_group,
+                 [[local_invocation_id]] const uint3 local_id)
 {
-  int2 texel = int2(global_id.xy);
+  uint2 tile_co = unpackUvec2x16(srt.tiles_coord_buf[work_group.x]);
+  int2 texel = int2(local_id.xy + tile_co * uint(SHADOW_DENOISE_GROUP_SIZE));
   if (!in_image_range(texel, srt.out_scratch_img)) {
     return;
   }
@@ -409,78 +570,83 @@ void atrous_main([[resource_table]] DenoiseAtrous &srt,
         float3 out_radiance = center_radiance;
         float out_variance = variance;
 
-        /* Early-out: clean pixels (no accumulated variance) keep their value untouched. */
-        if (variance > 1e-6f) {
-          float center_depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
-          float2 center_uv = (float2(texel) + 0.5f) * extent_inv;
-          float3 center_P = view.point_screen_to_world(float3(center_uv, center_depth));
-          float3 center_N = center_closure.N;
-          float center_lum = luminance(center_radiance);
-          float sigma = sqrt(variance);
+        float center_depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
+        float2 center_uv = (float2(texel) + 0.5f) * extent_inv;
+        float3 center_P = view.point_screen_to_world(float3(center_uv, center_depth));
+        float3 center_N = center_closure.N;
+        float center_lum = luminance(center_radiance);
+        float sigma = sqrt(variance);
 
-          float3 accum_radiance = center_radiance;
-          float accum_variance = variance;
-          float weight_accum = 1.0f;
+        float3 accum_radiance = center_radiance;
+        float accum_variance = variance;
+        float weight_accum = 1.0f;
 
-          for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-              if (x == 0 && y == 0) {
-                continue;
-              }
-              /* Discretized 3x3 gaussian kernel: edges weight 0.2, corners 0.05, center 1. */
-              float kernel_weight = (x * y == 0) ? 0.2f : 0.05f;
-              int2 sample_texel = texel + int2(x, y) * srt.atrous_stride;
-              if (!in_texture_range(sample_texel, srt.depth_tx)) {
-                continue;
-              }
-              float sample_depth = reverse_z::read(texelFetch(srt.depth_tx, sample_texel, 0).r);
-              if (sample_depth == 1.0f) {
-                /* Background. */
-                continue;
-              }
-              BsdfClosure sample_closure = reader.read_bin(sample_texel, uchar(bin));
-              if (sample_closure.type == CLOSURE_NONE_ID) {
-                continue;
-              }
-              int3 sample_layer_texel = int3(sample_texel, bin);
-              float4 sample_data = texelFetch(srt.in_radiance_tx, sample_layer_texel, 0);
-              float3 sample_radiance = colorspace::safe_color(sample_data.rgb);
-
-              float2 sample_uv = (float2(sample_texel) + 0.5f) * extent_inv;
-              float3 sample_P = view.point_screen_to_world(float3(sample_uv, sample_depth));
-
-              float depth_weight = filters::planar_weight(center_N, center_P, sample_P, 10000.0f);
-              float normal_weight = filters::angle_weight(center_N, sample_closure.N);
-              /* Exponential luminance weight scaled by the local standard deviation (SVGF
-               * phi factor k = 2): where the variance is ~0 the weight collapses and the
-               * filter is inert, preserving clean highlights by construction; where the
-               * variance is high, k > 1 lets the two clusters of binary shadow noise mix. */
-              float sample_lum = luminance(sample_radiance);
-              float lum_weight = exp(-abs(center_lum - sample_lum) / (sigma * 2.0f + 1e-4f));
-              float weight = kernel_weight * depth_weight * normal_weight * lum_weight;
-
-              float sample_variance = 0.0f;
-              if (srt.atrous_stride == 1) {
-                float4 sample_moments = texelFetch(srt.in_moments_tx, sample_layer_texel, 0);
-                float sample_len = max(sample_moments.b, 1.0f);
-                float sample_unbiased = sample_len / max(sample_len - 1.0f, 1.0f);
-                sample_variance = max(sample_moments.g - sample_moments.r * sample_moments.r, 0.0f) *
-                                  sample_unbiased;
-              }
-              else {
-                sample_variance = max(sample_data.a, 0.0f);
-              }
-
-              accum_radiance += sample_radiance * weight;
-              accum_variance += sample_variance * weight;
-              weight_accum += weight;
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) {
+              continue;
             }
-          }
+            /* Discretized 3x3 gaussian kernel: edges weight 0.2, corners 0.05, center 1. */
+            float kernel_weight = (x * y == 0) ? 0.2f : 0.05f;
+            int2 sample_texel = texel + int2(x, y) * srt.atrous_stride;
+            if (!in_texture_range(sample_texel, srt.depth_tx)) {
+              continue;
+            }
+            if (srt.atrous_stride != 1) {
+              /* Scratch is only written inside the dilated tile set D1. Pixels inside noisy
+               * tiles M have all their taps (max offset 8px) inside D1 by construction. */
+              int2 sample_tile = sample_texel / SHADOW_DENOISE_GROUP_SIZE;
+              if (imageLoad(srt.in_tile_mask_img, sample_tile).r == 0u) {
+                continue;
+              }
+            }
+            float sample_depth = reverse_z::read(texelFetch(srt.depth_tx, sample_texel, 0).r);
+            if (sample_depth == 1.0f) {
+              /* Background. */
+              continue;
+            }
+            BsdfClosure sample_closure = reader.read_bin(sample_texel, uchar(bin));
+            if (sample_closure.type == CLOSURE_NONE_ID) {
+              continue;
+            }
+            int3 sample_layer_texel = int3(sample_texel, bin);
+            float4 sample_data = texelFetch(srt.in_radiance_tx, sample_layer_texel, 0);
+            float3 sample_radiance = colorspace::safe_color(sample_data.rgb);
 
-          float weight_accum_inv = safe_rcp(weight_accum);
-          out_radiance = accum_radiance * weight_accum_inv;
-          out_variance = accum_variance * weight_accum_inv;
+            float2 sample_uv = (float2(sample_texel) + 0.5f) * extent_inv;
+            float3 sample_P = view.point_screen_to_world(float3(sample_uv, sample_depth));
+
+            float depth_weight = filters::planar_weight(center_N, center_P, sample_P, 10000.0f);
+            float normal_weight = filters::angle_weight(center_N, sample_closure.N);
+            /* Exponential luminance weight scaled by the local standard deviation (SVGF
+             * phi factor k = 2): where the variance is ~0 the weight collapses and the
+             * filter is inert, preserving clean highlights by construction; where the
+             * variance is high, k > 1 lets the two clusters of binary shadow noise mix. */
+            float sample_lum = luminance(sample_radiance);
+            float lum_weight = exp(-abs(center_lum - sample_lum) / (sigma * 2.0f + 1e-4f));
+            float weight = kernel_weight * depth_weight * normal_weight * lum_weight;
+
+            float sample_variance = 0.0f;
+            if (srt.atrous_stride == 1) {
+              float4 sample_moments = texelFetch(srt.in_moments_tx, sample_layer_texel, 0);
+              float sample_len = max(sample_moments.b, 1.0f);
+              float sample_unbiased = sample_len / max(sample_len - 1.0f, 1.0f);
+              sample_variance = max(sample_moments.g - sample_moments.r * sample_moments.r, 0.0f) *
+                                sample_unbiased;
+            }
+            else {
+              sample_variance = max(sample_data.a, 0.0f);
+            }
+
+            accum_radiance += sample_radiance * weight;
+            accum_variance += sample_variance * weight;
+            weight_accum += weight;
+          }
         }
+
+        float weight_accum_inv = safe_rcp(weight_accum);
+        out_radiance = accum_radiance * weight_accum_inv;
+        out_variance = accum_variance * weight_accum_inv;
 
         if (srt.atrous_final) {
           srt.store_radiance_direct(texel, bin, out_radiance);
@@ -497,3 +663,6 @@ PipelineCompute temporal(temporal_main);
 PipelineCompute atrous(atrous_main);
 
 }  // namespace eevee::shadow::denoise
+
+PipelineCompute eevee_shadow_denoise_tile_classify(eevee::shadow::denoise::tile_classify);
+PipelineCompute eevee_shadow_denoise_tile_compact(eevee::shadow::denoise::tile_compact);

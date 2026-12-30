@@ -121,7 +121,9 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
         DEFERRED_AOV_CLEAR,
         GPU_stencil_export_support() ? DEFERRED_TILE_CLASSIFY : DEFERRED_TILE_CLASSIFY_FALLBACK,
         SHADOW_DENOISE_TEMPORAL,
-        SHADOW_DENOISE_ATROUS};
+        SHADOW_DENOISE_ATROUS,
+        SHADOW_DENOISE_TILE_CLASSIFY,
+        SHADOW_DENOISE_TILE_COMPACT};
     request(DEFERRED_LIGHTING_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -510,6 +512,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_shadow_denoise_atrous";
     case SHADOW_DENOISE_TEMPORAL:
       return "eevee_shadow_denoise_temporal";
+    case SHADOW_DENOISE_TILE_CLASSIFY:
+      return "eevee_shadow_denoise_tile_classify";
+    case SHADOW_DENOISE_TILE_COMPACT:
+      return "eevee_shadow_denoise_tile_compact";
     case SHADOW_PAGE_ALLOCATE:
       return "eevee_shadow_page_allocate";
     case SHADOW_PAGE_CLEAR:

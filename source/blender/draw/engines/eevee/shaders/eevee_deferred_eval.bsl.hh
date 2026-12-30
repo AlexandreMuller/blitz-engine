@@ -79,9 +79,11 @@ struct LightEval {
   [[specialization_constant(-1)]] int render_pass_shadow_id;
   [[specialization_constant(1)]] int shadow_ray_count;
   [[specialization_constant(6)]] int shadow_ray_step_count;
+  [[specialization_constant(false)]] bool use_shadow_visibility;
 
   /* Chaining to next pass. */
   [[image(2, write, DEFERRED_RADIANCE_FORMAT)]] uimage2DArray direct_radiance_imgs;
+  [[image(6, write, UNORM_8)]] image2D shadow_visibility_img;
   /* Optimized out if use_split_indirect is false. */
   [[image(3, write, RAYTRACE_RADIANCE_FORMAT)]] image2D indirect_radiance_1_img;
   [[image(4, write, RAYTRACE_RADIANCE_FORMAT)]] image2D indirect_radiance_2_img;
@@ -249,6 +251,23 @@ void light_eval_frag([[resource_table]] LightEval &srt,
         }
       }
     }
+  }
+
+  /* Shadow visibility per pixel used by the shadow denoiser penumbra mask (Fase 2). The
+   * transmission pass leaves it to the reflection pass which already visited every surface. */
+  if (srt.use_shadow_visibility && !srt.use_transmission) {
+    float shadowed_lum = 0.0f;
+    float unshadowed_lum = 0.0f;
+    for (uint i = 0u; i < 3; i++) [[unroll]] {
+      if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+        if (i < uint(closure_count)) {
+          shadowed_lum += average(ctx.stack.cl[i].light_shadowed);
+          unshadowed_lum += average(ctx.stack.cl[i].light_unshadowed);
+        }
+      }
+    }
+    float visibility = (unshadowed_lum > 1e-8f) ? saturate(shadowed_lum / unshadowed_lum) : 1.0f;
+    imageStore(srt.shadow_visibility_img, texel, float4(visibility, 0.0f, 0.0f, 1.0f));
   }
 }
 
